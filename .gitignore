@@ -1,0 +1,39 @@
+# Python environments & bytecode
+venv/
+.venv/
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+*.pyd
+.pytest_cache/
+
+# Compiled C++ binaries & shared libraries
+*.exe
+*.dll
+*.so
+*.dylib
+*.o
+*.obj
+*.lib
+*.a
+
+# Large model weights, blobs & runtime caches
+*.myai
+*.gguf
+*.bin
+*.safetensors
+*.pt
+*.pth
+data/layers/
+.kv_prefix_cache/
+
+# Runtime telemetry logs
+telemetry_live.json
+telemetry_report.json
+
+# OS & IDE files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
