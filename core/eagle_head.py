@@ -115,7 +115,7 @@ class EagleMultiTokenHead(nn.Module):
 
     Given normalized 14B hidden state h_t (at position i) and next_tok (t_{i+1}),
     unrolls K future predictions (t_{i+2}, ..., t_{i+K+1}) sharing weight-tied
-    compact token embeddings for < 3 ms CPU draft latency.
+    compact token embeddings for < 5 ms CPU draft latency.
     """
 
     def __init__(
@@ -124,11 +124,14 @@ class EagleMultiTokenHead(nn.Module):
         d_model: int = 5120,
         d_draft: int = 512,
         dropout: float = 0.0,
+        num_blocks: int = 1,
+        enable_feat_proj: bool = False,
     ):
         super().__init__()
         self.d_model = int(d_model)
         self.d_draft = int(d_draft)
         self.dropout = float(dropout)
+        self.num_blocks = max(1, int(num_blocks))
         self.vocab_mapper = vocab_mapper
         v_size = vocab_mapper.size
 
@@ -138,11 +141,17 @@ class EagleMultiTokenHead(nn.Module):
         nn.init.normal_(self.tok_emb.weight, mean=0.0, std=self.d_draft ** -0.5)
         self.fuse = nn.Linear(self.d_draft * 2, self.d_draft, bias=False)
         self.fuse_norm = nn.LayerNorm(self.d_draft)
-        self.step_block = EagleStepBlock(self.d_draft, dropout=self.dropout)
+        self.step_blocks = nn.ModuleList(
+            [EagleStepBlock(self.d_draft, dropout=self.dropout) for _ in range(self.num_blocks)]
+        )
         self.out_norm = nn.LayerNorm(self.d_draft)
         self.lm_head = nn.Linear(self.d_draft, v_size, bias=False)
-        # Weight tying halves parameter footprint & stabilizes small-sample training
+        # Weight tying halves parameter footprint & stabilizes training
         self.lm_head.weight = self.tok_emb.weight
+        # Training-only auxiliary head to align predicted states with 14B h_{t+k}
+        self.feat_proj: Optional[nn.Linear] = (
+            nn.Linear(self.d_draft, self.d_model, bias=False) if enable_feat_proj else None
+        )
         self.meta: Dict[str, object] = {}
 
     def init_state(self, h_norm_14b: torch.Tensor) -> torch.Tensor:
@@ -152,23 +161,36 @@ class EagleMultiTokenHead(nn.Module):
             h = F.dropout(h, p=self.dropout, training=True)
         return h
 
-    def step(
+    def _step_internal(
         self,
         state: torch.Tensor,
         prev_tok_compact: torch.Tensor,
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Advance one autoregressive draft step and emit compact vocab logits."""
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Run one draft step and return (next_state, logits, normalized out_feat)."""
         e = self.tok_emb(prev_tok_compact)
         if self.dropout > 0.0 and self.training:
             e = F.dropout(e, p=self.dropout, training=True)
         mixed = self.fuse_norm(F.silu(self.fuse(torch.cat([state, e], dim=-1))))
         if self.dropout > 0.0 and self.training:
             mixed = F.dropout(mixed, p=self.dropout, training=True)
-        next_state = self.step_block(state + mixed)
+        next_state = state + mixed
+        for blk in self.step_blocks:
+            next_state = blk(next_state)
         out_feat = self.out_norm(next_state)
         if self.dropout > 0.0 and self.training:
-            out_feat = F.dropout(out_feat, p=self.dropout, training=True)
-        logits = self.lm_head(out_feat)
+            out_feat_drop = F.dropout(out_feat, p=self.dropout, training=True)
+        else:
+            out_feat_drop = out_feat
+        logits = self.lm_head(out_feat_drop)
+        return next_state, logits, out_feat
+
+    def step(
+        self,
+        state: torch.Tensor,
+        prev_tok_compact: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Advance one autoregressive draft step and emit compact vocab logits."""
+        next_state, logits, _ = self._step_internal(state, prev_tok_compact)
         return next_state, logits
 
     def forward_unrolled(
@@ -176,7 +198,8 @@ class EagleMultiTokenHead(nn.Module):
         h_norm_batch: torch.Tensor,
         tok_seq_compact: torch.Tensor,
         scheduled_sample_prob: float = 0.0,
-    ) -> List[torch.Tensor]:
+        return_features: bool = False,
+    ):
         """
         Training forward across H = tok_seq_compact.size(1) - 1 steps.
         tok_seq_compact[:, 0] is input token t_{i+1}, and tok_seq_compact[:, k]
@@ -185,11 +208,14 @@ class EagleMultiTokenHead(nn.Module):
         state = self.init_state(h_norm_batch)
         horizon = tok_seq_compact.size(1) - 1
         step_logits: List[torch.Tensor] = []
+        step_feats: List[torch.Tensor] = []
 
         curr_in = tok_seq_compact[:, 0]
         for k in range(horizon):
-            state, logits = self.step(state, curr_in)
+            state, logits, out_feat = self._step_internal(state, curr_in)
             step_logits.append(logits)
+            if return_features:
+                step_feats.append(out_feat)
             if k + 1 < horizon:
                 gt_next = tok_seq_compact[:, k + 1]
                 if scheduled_sample_prob > 0.0:
@@ -200,7 +226,59 @@ class EagleMultiTokenHead(nn.Module):
                     curr_in = torch.where(use_pred, pred_next, gt_next)
                 else:
                     curr_in = gt_next
+        if return_features:
+            return step_logits, step_feats
         return step_logits
+
+    @torch.no_grad()
+    def warm_start_from_14b(
+        self,
+        lm_head_weight: torch.Tensor,
+        embed_weight: Optional[torch.Tensor] = None,
+        blend_embed: float = 0.25,
+    ) -> None:
+        """
+        Initialize `proj_h`, `tok_emb`/`lm_head`, and optional `feat_proj` from
+        truncated SVD of Qwen-14B's real output/embedding geometry so training
+        starts inside the true 14B token manifold instead of random Gaussian noise.
+        """
+        valid_ids = [tid for tid in self.vocab_mapper.idx_to_id[1:] if 0 <= tid < lm_head_weight.size(0)]
+        if len(valid_ids) <= self.d_draft:
+            return
+
+        dev = self.proj_h.weight.device
+        id_t = torch.tensor(valid_ids, dtype=torch.long, device=lm_head_weight.device)
+        w_lm = lm_head_weight.index_select(0, id_t).to(device=dev, dtype=torch.float32)
+
+        q = min(self.d_draft, w_lm.size(0) - 1, w_lm.size(1))
+        u_mat, s_vals, v_mat = torch.svd_lowrank(w_lm, q=q, niter=4)
+
+        # Initialize proj_h: (d_draft, d_model) <- V^T
+        proj_w = torch.zeros_like(self.proj_h.weight, dtype=torch.float32)
+        proj_w[:q, : v_mat.size(0)].copy_(v_mat.T)
+        self.proj_h.weight.copy_(proj_w)
+
+        if self.feat_proj is not None:
+            fp_w = torch.zeros_like(self.feat_proj.weight, dtype=torch.float32)
+            fp_w[: v_mat.size(0), :q].copy_(v_mat)
+            self.feat_proj.weight.copy_(fp_w)
+
+        # Initialize compact tok_emb / weight-tied lm_head from U * sqrt(S)
+        target_std = self.d_draft ** -0.5
+        emb_lm = u_mat * torch.sqrt(s_vals.clamp(min=1e-6)).unsqueeze(0)
+        emb_lm = emb_lm * (target_std / emb_lm.std().clamp(min=1e-6))
+
+        if embed_weight is not None and blend_embed > 0.0:
+            emb_id_t = torch.tensor(valid_ids, dtype=torch.long, device=embed_weight.device)
+            w_emb = embed_weight.index_select(0, emb_id_t).to(device=dev, dtype=torch.float32)
+            emb_proj = w_emb @ v_mat
+            emb_proj = emb_proj * (target_std / emb_proj.std().clamp(min=1e-6))
+            emb_init = (1.0 - blend_embed) * emb_lm + blend_embed * emb_proj
+        else:
+            emb_init = emb_lm
+
+        self.tok_emb.weight.zero_()
+        self.tok_emb.weight[1 : 1 + len(valid_ids), :q].copy_(emb_init)
 
     @torch.no_grad()
     def predict_draft(
@@ -208,12 +286,14 @@ class EagleMultiTokenHead(nn.Module):
         h_norm_14b: torch.Tensor,
         next_tok_id: int,
         max_draft: int = 4,
-        min_prob: float = 0.14,
+        min_prob: float = 0.35,
+        step_thresholds: Optional[Tuple[float, ...]] = None,
     ) -> List[Tuple[int, float]]:
         """
         Predict up to `max_draft` future 14B tokens (t_{i+2} ..) from the latest
         14B hidden state and accepted token. Stops early if probability drops below
-        `min_prob` or if <unk> (index 0) is top choice.
+        `step_thresholds[step_idx]` (when provided) or `min_prob`, or if <unk>
+        (index 0) is top choice.
         """
         self.eval()
         h_in = h_norm_14b.float()
@@ -224,7 +304,7 @@ class EagleMultiTokenHead(nn.Module):
         curr_t = torch.tensor([curr_idx], dtype=torch.long, device=state.device)
 
         drafts: List[Tuple[int, float]] = []
-        for _ in range(max_draft):
+        for step_idx in range(max_draft):
             state, logits = self.step(state, curr_t)
             # Suppress slot 0 (<unk>) during drafting
             logits_valid = logits[0]
@@ -235,7 +315,12 @@ class EagleMultiTokenHead(nn.Module):
             best_idx = int(best_idx_t.item())
             prob_val = float(best_prob.item())
             real_tid = self.vocab_mapper.decode_idx(best_idx)
-            if real_tid < 0 or prob_val < min_prob:
+            thresh = (
+                step_thresholds[step_idx]
+                if (step_thresholds is not None and step_idx < len(step_thresholds))
+                else min_prob
+            )
+            if real_tid < 0 or prob_val < thresh:
                 break
             drafts.append((real_tid, prob_val))
             curr_t = torch.tensor([best_idx], dtype=torch.long, device=state.device)
@@ -274,11 +359,17 @@ class EagleMultiTokenHead(nn.Module):
     def save_checkpoint(self, path: str = EAGLE_MODEL_PATH, meta: Optional[Dict[str, object]] = None) -> None:
         os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
         payload = {
+            "arch_version": 2,
             "d_model": self.d_model,
             "d_draft": self.d_draft,
+            "num_blocks": self.num_blocks,
             "dropout": self.dropout,
             "idx_to_id": self.vocab_mapper.idx_to_id,
-            "state_dict": {k: v.half().cpu() for k, v in self.state_dict().items()},
+            "state_dict": {
+                k: v.half().cpu()
+                for k, v in self.state_dict().items()
+                if not k.startswith("feat_proj.")
+            },
             "meta": meta if meta is not None else self.meta,
         }
         tmp_path = path + ".tmp"
@@ -289,13 +380,21 @@ class EagleMultiTokenHead(nn.Module):
     def load_checkpoint(cls, path: str = EAGLE_MODEL_PATH) -> "EagleMultiTokenHead":
         payload = torch.load(path, map_location="cpu", weights_only=False)
         mapper = EagleVocabMapper(payload["idx_to_id"])
+        num_blocks = int(payload.get("num_blocks", 1))
         model = cls(
             vocab_mapper=mapper,
             d_model=int(payload["d_model"]),
             d_draft=int(payload["d_draft"]),
             dropout=float(payload.get("dropout", 0.0)),
+            num_blocks=num_blocks,
+            enable_feat_proj=False,
         )
-        fp32_state = {k: v.float() for k, v in payload["state_dict"].items()}
+        fp32_state: Dict[str, torch.Tensor] = {}
+        for k, v in payload["state_dict"].items():
+            if k.startswith("feat_proj."):
+                continue
+            new_k = k.replace("step_block.", "step_blocks.0.", 1) if k.startswith("step_block.") else k
+            fp32_state[new_k] = v.float()
         model.load_state_dict(fp32_state, strict=True)
         model.meta = dict(payload.get("meta", {}))
         model.eval()

@@ -1,30 +1,33 @@
 """
-Kaggle GPU Accelerated Collector + EAGLE-14B Trainer (Option A)
-===============================================================
-Designed for Kaggle Notebooks (`GPU T4 x2`, 32 GB VRAM, `/kaggle/temp/` scratch).
-Generates authentic `Qwen/Qwen2.5-Coder-14B-Instruct` answers over public
-datasets (`databricks-dolly-15k`), extracts exact post-RMSNorm 48-layer hidden
-states on GPU (~200x faster than CPU), updates `learned_14b_common.json` and
-`corpus_14b.jsonl`, and trains `EagleMultiTokenHead` on CUDA GPU — saving a
-CPU-compatible `models/eagle_14b_head.pt` checkpoint for local `run_14b.py`.
+Kaggle / Colab GPU Accelerated Collector + EAGLE-V2 Trainer
+===========================================================
+Designed for Colab T4 (15 GB VRAM / 12.7 GB RAM) and Kaggle T4 x2.
+Upgrades over V1:
+  - Google Drive / persistent shard sync (`eagle_shards/shard_XXXXX.pt`) so
+    long runs never OOM System RAM and resume automatically across disconnects.
+  - Extracts top-16 real 14B `lm_head` probabilities for Teacher KL distillation.
+  - Truncated SVD warm-start from Qwen-14B `lm_head` + `embed_tokens`.
+  - Next-hidden-state feature alignment (`feat_proj`) + scheduled sampling.
+  - Multi-block `d_draft=768, num_blocks=3` EAGLE-V2 head (`~30 MB` FP16).
 
-Usage inside Kaggle Notebook:
+Usage inside Colab / Kaggle:
     !git clone https://github.com/Vijay-38/AI-Engine.git
     %cd AI-Engine
     !pip install -q bitsandbytes accelerate transformers
-    !python kaggle_train_eagle.py --dataset dolly-15k --num-prompts 500 --max-tokens 96 --epochs 25
+    !python kaggle_train_eagle.py --dataset both --num-prompts 3000 --max-tokens 128 --epochs 30
 """
 
 import argparse
+import glob
 import json
 import math
 import os
 import random
+import shutil
 import sys
 import time
 from typing import Dict, List, Optional, Set, Tuple
 
-# Keep large HF downloads out of /kaggle/working (20 GB quota) when /kaggle/temp exists
 if os.path.isdir("/kaggle/temp") and "HF_HOME" not in os.environ:
     os.environ["HF_HOME"] = "/kaggle/temp/hf_cache"
 
@@ -39,7 +42,7 @@ from core.eagle_head import (
     EagleMultiTokenHead,
     EagleVocabMapper,
 )
-from core.usage_tiers import UsageTierEngine
+from core.usage_tiers import LEARNED_14B_FILE, UsageTierEngine
 from train_eagle_head import (
     INTERNET_PROMPTS_FILE,
     download_public_dataset,
@@ -47,12 +50,72 @@ from train_eagle_head import (
     load_corpus_records,
 )
 
+TOP_K_TEACHER = 16
+
+
+def resolve_persistence_dirs(drive_dir: Optional[str], states_dir: Optional[str]) -> Tuple[Optional[str], str]:
+    """Resolve optional Google Drive sync folder and local/Drive shard directory."""
+    resolved_drive: Optional[str] = None
+    if drive_dir:
+        resolved_drive = os.path.abspath(drive_dir)
+    elif os.path.isdir("/content/drive/MyDrive"):
+        resolved_drive = "/content/drive/MyDrive/AI-Engine-Eagle"
+
+    if states_dir:
+        resolved_shards = os.path.abspath(states_dir)
+    elif resolved_drive:
+        resolved_shards = os.path.join(resolved_drive, "eagle_shards")
+    elif os.path.isdir("/kaggle/temp"):
+        resolved_shards = "/kaggle/temp/eagle_shards"
+    else:
+        resolved_shards = os.path.join(os.path.dirname(EAGLE_MODEL_PATH), "eagle_shards")
+
+    if resolved_drive:
+        os.makedirs(resolved_drive, exist_ok=True)
+    os.makedirs(resolved_shards, exist_ok=True)
+    return resolved_drive, resolved_shards
+
+
+def _copy_if_newer(src: str, dst: str) -> None:
+    if not os.path.isfile(src):
+        return
+    os.makedirs(os.path.dirname(os.path.abspath(dst)), exist_ok=True)
+    tmp = dst + ".tmp"
+    shutil.copy2(src, tmp)
+    os.replace(tmp, dst)
+
+
+def sync_from_drive(drive_dir: Optional[str]) -> None:
+    """Restore saved corpus, learned vocab, and checkpoint from Drive if present."""
+    if not drive_dir or not os.path.isdir(drive_dir):
+        return
+    pairs = [
+        (os.path.join(drive_dir, "corpus_14b.jsonl"), CORPUS_14B_FILE),
+        (os.path.join(drive_dir, "learned_14b_common.json"), LEARNED_14B_FILE),
+        (os.path.join(drive_dir, "eagle_14b_head.pt"), EAGLE_MODEL_PATH),
+    ]
+    for src, dst in pairs:
+        if os.path.isfile(src):
+            if not os.path.isfile(dst) or os.path.getsize(src) > os.path.getsize(dst):
+                _copy_if_newer(src, dst)
+                print(f"[Drive Sync] Restored {os.path.basename(dst)} from {drive_dir}", flush=True)
+
+
+def sync_to_drive(drive_dir: Optional[str]) -> None:
+    """Mirror corpus, learned vocab, and EAGLE checkpoint safely to Google Drive."""
+    if not drive_dir:
+        return
+    pairs = [
+        (CORPUS_14B_FILE, os.path.join(drive_dir, "corpus_14b.jsonl")),
+        (LEARNED_14B_FILE, os.path.join(drive_dir, "learned_14b_common.json")),
+        (EAGLE_MODEL_PATH, os.path.join(drive_dir, "eagle_14b_head.pt")),
+    ]
+    for src, dst in pairs:
+        _copy_if_newer(src, dst)
+
 
 def load_hf_14b_gpu(model_id: str = "Qwen/Qwen2.5-Coder-14B-Instruct"):
-    """
-    Load Qwen2.5-Coder-14B-Instruct onto Kaggle GPU (4-bit NF4 preferred so it fits
-    comfortably on a single T4 16 GB or across T4 x2 with plenty of activation headroom).
-    """
+    """Load Qwen2.5-Coder-14B-Instruct onto GPU (4-bit NF4 preferred on T4)."""
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     print(f"[GPU Init] Loading tokenizer & model: {model_id} ...", flush=True)
@@ -94,48 +157,97 @@ def load_hf_14b_gpu(model_id: str = "Qwen/Qwen2.5-Coder-14B-Instruct"):
 
 @torch.no_grad()
 def verify_postnorm_alignment(model, sample_ids: torch.Tensor) -> None:
-    """
-    Sanity check: verify `model.model(...).last_hidden_state` matches the input to
-    `model.lm_head` (i.e. RMSNorm already applied) so extracted h_norm matches CPU .myai.
-    """
+    """Verify `model.model(...).last_hidden_state` matches input to `model.lm_head`."""
     base_out = model.model(sample_ids)
     h_last = base_out.last_hidden_state[:, -1:, :]
-    logits_via_h = model.lm_head(h_last)
+    lm_dev = model.lm_head.weight.device
+    logits_via_h = model.lm_head(h_last.to(lm_dev))
     full_out = model(sample_ids)
     logits_full = full_out.logits[:, -1:, :]
     pred_h = int(logits_via_h.argmax(dim=-1).item())
     pred_full = int(logits_full.argmax(dim=-1).item())
     if pred_h != pred_full:
-        raise RuntimeError(
-            f"Post-norm hidden state mismatch: lm_head(h_last)={pred_h} vs full={pred_full}"
-        )
+        raise RuntimeError(f"Post-norm hidden state mismatch: lm_head(h_last)={pred_h} vs full={pred_full}")
     print(f"[Sanity] Post-RMSNorm alignment verified (top-1 token ID={pred_h} matches exactly).", flush=True)
 
 
-def _save_gpu_states(
-    path: str,
+def list_shard_files(shards_dir: str) -> List[str]:
+    return sorted(glob.glob(os.path.join(shards_dir, "shard_*.pt")))
+
+
+def migrate_legacy_states_if_needed(shards_dir: str) -> Set[int]:
+    """Scan existing shards (and migrate legacy monolithic eagle_gpu_states.pt if present)."""
+    done_seq_ids: Set[int] = set()
+    existing_shards = list_shard_files(shards_dir)
+
+    if not existing_shards:
+        legacy_candidates = [
+            "/kaggle/temp/eagle_gpu_states.pt",
+            os.path.join(os.path.dirname(EAGLE_MODEL_PATH), "eagle_gpu_states.pt"),
+        ]
+        for legacy_path in legacy_candidates:
+            if os.path.isfile(legacy_path):
+                try:
+                    prev = torch.load(legacy_path, map_location="cpu", weights_only=False)
+                    h_prev = prev.get("h_norm")
+                    if h_prev is not None and h_prev.numel() > 0:
+                        shard_path = os.path.join(shards_dir, "shard_00000.pt")
+                        torch.save(
+                            {
+                                "done_indices": prev.get("done_indices", []),
+                                "h_norm": h_prev.half().cpu(),
+                                "tok_windows": prev["tok_windows"].to(torch.int32).cpu(),
+                                "seq_ids": prev["seq_ids"].to(torch.int32).cpu(),
+                            },
+                            shard_path,
+                        )
+                        existing_shards = [shard_path]
+                        print(f"[Migrate] Imported {h_prev.size(0):,} V1 states into {shard_path}", flush=True)
+                        break
+                except Exception:
+                    pass
+
+    for sp in existing_shards:
+        try:
+            d = torch.load(sp, map_location="cpu", weights_only=False)
+            done_seq_ids.update(int(x) for x in d.get("done_indices", []))
+        except Exception:
+            pass
+    return done_seq_ids
+
+
+def _save_shard(
+    shards_dir: str,
+    shard_idx: int,
     h_chunks: List[torch.Tensor],
     win_chunks: List[torch.Tensor],
     seq_chunks: List[torch.Tensor],
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Atomically compact and persist accumulated FP16 hidden-state caches."""
-    h_cat = torch.cat(h_chunks, dim=0) if h_chunks else torch.empty(0, dtype=torch.float16)
-    w_cat = torch.cat(win_chunks, dim=0) if win_chunks else torch.empty(0, dtype=torch.long)
-    s_cat = torch.cat(seq_chunks, dim=0) if seq_chunks else torch.empty(0, dtype=torch.long)
-    if path and h_cat.numel() > 0:
-        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-        tmp_path = path + ".tmp"
-        torch.save(
-            {
-                "done_indices": sorted(set(s_cat.tolist())),
-                "h_norm": h_cat,
-                "tok_windows": w_cat,
-                "seq_ids": s_cat,
-            },
-            tmp_path,
-        )
-        os.replace(tmp_path, path)
-    return h_cat, w_cat, s_cat
+    tidx_chunks: List[torch.Tensor],
+    tprob_chunks: List[torch.Tensor],
+) -> int:
+    if not h_chunks:
+        return 0
+    h_cat = torch.cat(h_chunks, dim=0).half().cpu()
+    w_cat = torch.cat(win_chunks, dim=0).to(torch.int32).cpu()
+    s_cat = torch.cat(seq_chunks, dim=0).to(torch.int32).cpu()
+    ti_cat = torch.cat(tidx_chunks, dim=0).to(torch.int32).cpu()
+    tp_cat = torch.cat(tprob_chunks, dim=0).half().cpu()
+
+    shard_path = os.path.join(shards_dir, f"shard_{shard_idx:05d}.pt")
+    tmp_path = shard_path + ".tmp"
+    torch.save(
+        {
+            "done_indices": sorted(set(s_cat.tolist())),
+            "h_norm": h_cat,
+            "tok_windows": w_cat,
+            "seq_ids": s_cat,
+            "teacher_ids": ti_cat,
+            "teacher_probs": tp_cat,
+        },
+        tmp_path,
+    )
+    os.replace(tmp_path, shard_path)
+    return int(h_cat.size(0))
 
 
 @torch.no_grad()
@@ -149,8 +261,8 @@ def _process_gpu_subbatch(
     eos_ids: List[int],
     append_corpus_record,
     usage_engine,
-) -> Tuple[List[torch.Tensor], List[torch.Tensor], List[torch.Tensor], int]:
-    """Generate and extract aligned post-RMSNorm states for one batch."""
+) -> Tuple[List[torch.Tensor], List[torch.Tensor], List[torch.Tensor], List[torch.Tensor], List[torch.Tensor], int]:
+    """Generate 14B completions and extract aligned hidden states + top-16 teacher probs."""
     chat_texts = [
         f"<|im_start|>user\n{q}<|im_end|>\n<|im_start|>assistant\n" for _, _, q in batch
     ]
@@ -158,6 +270,7 @@ def _process_gpu_subbatch(
     input_ids = enc.input_ids.to(device)
     attention_mask = enc.attention_mask.to(device)
     prompt_padded_len = input_ids.size(1)
+    lm_dev = model.lm_head.weight.device
 
     gen_out = model.generate(
         input_ids=input_ids,
@@ -172,6 +285,8 @@ def _process_gpu_subbatch(
     h_out: List[torch.Tensor] = []
     w_out: List[torch.Tensor] = []
     s_out: List[torch.Tensor] = []
+    ti_out: List[torch.Tensor] = []
+    tp_out: List[torch.Tensor] = []
     batch_toks = 0
 
     for b_i, (q_idx, cat, question) in enumerate(batch):
@@ -201,18 +316,38 @@ def _process_gpu_subbatch(
         p_len = len(prompt_ids)
         usable_end = len(full_ids) - (horizon + 1)
         start_i = max(0, p_len - 1)
-        if usable_end <= start_i:
+        L = usable_end - start_i
+        if L <= 0:
             continue
 
         h_slice = h_all[start_i:usable_end].half().cpu()
         win_rows = [full_ids[pos + 1 : pos + 2 + horizon] for pos in range(start_i, usable_end)]
 
+        # Compute top-K teacher distributions from real 14B lm_head in small chunks
+        h_teach_in = h_all[start_i + 1 : usable_end + horizon]
+        t_ids_list: List[torch.Tensor] = []
+        t_probs_list: List[torch.Tensor] = []
+        for c_start in range(0, h_teach_in.size(0), 128):
+            chunk_h = h_teach_in[c_start : c_start + 128].to(lm_dev)
+            t_logits = model.lm_head(chunk_h).float()
+            t_probs = F.softmax(t_logits, dim=-1)
+            vals, idxs = torch.topk(t_probs, k=TOP_K_TEACHER, dim=-1)
+            t_ids_list.append(idxs.to(torch.int32).cpu())
+            t_probs_list.append(vals.half().cpu())
+        t_ids_seq = torch.cat(t_ids_list, dim=0)
+        t_probs_seq = torch.cat(t_probs_list, dim=0)
+
+        step_t_ids = torch.stack([t_ids_seq[k : k + L] for k in range(horizon)], dim=1)
+        step_t_probs = torch.stack([t_probs_seq[k : k + L] for k in range(horizon)], dim=1)
+
         h_out.append(h_slice)
-        w_out.append(torch.tensor(win_rows, dtype=torch.long))
-        s_out.append(torch.full((h_slice.size(0),), q_idx, dtype=torch.long))
+        w_out.append(torch.tensor(win_rows, dtype=torch.int32))
+        s_out.append(torch.full((L,), q_idx, dtype=torch.int32))
+        ti_out.append(step_t_ids)
+        tp_out.append(step_t_probs)
 
     del gen_out, input_ids, attention_mask
-    return h_out, w_out, s_out, batch_toks
+    return h_out, w_out, s_out, ti_out, tp_out, batch_toks
 
 
 @torch.no_grad()
@@ -220,44 +355,43 @@ def collect_and_extract_gpu(
     model,
     tokenizer,
     prompts: List[Tuple[int, str, str]],
-    max_new_tokens: int = 96,
+    shards_dir: str,
+    drive_dir: Optional[str] = None,
+    max_new_tokens: int = 128,
     horizon: int = 4,
-    gen_batch_size: int = 6,
-    save_states_to: Optional[str] = None,
+    gen_batch_size: int = 8,
     checkpoint_every_batches: int = 20,
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """
-    Generates authentic 14B completions on GPU in mini-batches (with OOM fallback
-    and periodic checkpointing), updates `corpus_14b.jsonl` + `learned_14b_common.json`,
-    and returns merged normalized 48-layer hidden states h_norm.
-    """
+) -> None:
+    """Generate authentic 14B traces and write System-RAM-safe sharded states."""
     from profile_14b_vocab import append_corpus_record
 
     usage_engine = UsageTierEngine.get_instance()
     device = next(model.parameters()).device
-
     tokenizer.padding_side = "left"
     eos_ids = [tid for tid in (tokenizer.eos_token_id, 151645, 151643) if tid is not None]
-
-    h_chunks: List[torch.Tensor] = []
-    win_chunks: List[torch.Tensor] = []
-    seq_chunks: List[torch.Tensor] = []
-
-    if save_states_to and os.path.isfile(save_states_to):
-        try:
-            prev = torch.load(save_states_to, map_location="cpu", weights_only=False)
-            if prev.get("h_norm") is not None and prev["h_norm"].numel() > 0:
-                h_chunks.append(prev["h_norm"])
-                win_chunks.append(prev["tok_windows"])
-                seq_chunks.append(prev["seq_ids"])
-                print(f"[GPU Extract] Resumed {prev['h_norm'].size(0):,} cached states from {save_states_to}.", flush=True)
-        except Exception:
-            pass
 
     if prompts:
         sample_chatml = f"<|im_start|>user\n{prompts[0][2]}<|im_end|>\n<|im_start|>assistant\n"
         sample_t = tokenizer(sample_chatml, return_tensors="pt").input_ids.to(device)
         verify_postnorm_alignment(model, sample_t)
+
+    existing_shards = list_shard_files(shards_dir)
+    next_shard_idx = len(existing_shards)
+    total_saved_states = 0
+    for sp in existing_shards:
+        try:
+            d = torch.load(sp, map_location="cpu", weights_only=False)
+            total_saved_states += int(d["h_norm"].size(0))
+        except Exception:
+            pass
+    if total_saved_states > 0:
+        print(f"[GPU Extract] Resuming with {total_saved_states:,} states across {len(existing_shards)} shards.", flush=True)
+
+    h_chunks: List[torch.Tensor] = []
+    win_chunks: List[torch.Tensor] = []
+    seq_chunks: List[torch.Tensor] = []
+    tidx_chunks: List[torch.Tensor] = []
+    tprob_chunks: List[torch.Tensor] = []
 
     t_all = time.perf_counter()
     total_seqs = len(prompts)
@@ -268,139 +402,331 @@ def collect_and_extract_gpu(
         batch = prompts[b_start : b_start + gen_batch_size]
         t_g0 = time.perf_counter()
         try:
-            bh, bw, bs, batch_toks = _process_gpu_subbatch(
+            bh, bw, bs, bti, btp, batch_toks = _process_gpu_subbatch(
                 model, tokenizer, batch, max_new_tokens, horizon, device, eos_ids,
                 append_corpus_record, usage_engine,
             )
         except torch.cuda.OutOfMemoryError:
-            print(f"[GPU OOM Guard] Batch size {len(batch)} hit VRAM limit; retrying 1-by-1 cleanly...", flush=True)
+            print(f"[GPU OOM Guard] Batch size {len(batch)} hit VRAM limit; retrying 1-by-1...", flush=True)
             torch.cuda.empty_cache()
-            bh, bw, bs, batch_toks = [], [], [], 0
+            bh, bw, bs, bti, btp, batch_toks = [], [], [], [], [], 0
             for item in batch:
-                sh, sw, ss, st = _process_gpu_subbatch(
+                sh, sw, ss, sti, stp, st = _process_gpu_subbatch(
                     model, tokenizer, [item], max_new_tokens, horizon, device, eos_ids,
                     append_corpus_record, usage_engine,
                 )
                 bh.extend(sh)
                 bw.extend(sw)
                 bs.extend(ss)
+                bti.extend(sti)
+                btp.extend(stp)
                 batch_toks += st
 
         gen_elapsed = max(time.perf_counter() - t_g0, 1e-6)
         h_chunks.extend(bh)
         win_chunks.extend(bw)
         seq_chunks.extend(bs)
+        tidx_chunks.extend(bti)
+        tprob_chunks.extend(btp)
 
         done_count += len(batch)
         batch_counter += 1
         elapsed_all = time.perf_counter() - t_all
         tok_s = batch_toks / gen_elapsed
         eta_sec = (elapsed_all / max(done_count, 1)) * (total_seqs - done_count)
-        total_states = sum(x.size(0) for x in h_chunks)
+        buffered_states = sum(x.size(0) for x in h_chunks)
         print(
-            f"[GPU {done_count:>4}/{total_seqs}] batch_gen={batch_toks:>3} toks ({tok_s:5.1f} tok/s) | "
-            f"states={total_states:,} | unique_14b_vocab={len(usage_engine.learned_14b_counts):,} | "
+            f"[GPU {done_count:>4}/{total_seqs}] batch_gen={batch_toks:>4} toks ({tok_s:5.1f} tok/s) | "
+            f"states={total_saved_states + buffered_states:,} | unique_14b_vocab={len(usage_engine.learned_14b_counts):,} | "
             f"ETA {int(eta_sec // 60)}m{int(eta_sec % 60):02d}s",
             flush=True,
         )
 
-        if save_states_to and (batch_counter % checkpoint_every_batches == 0):
-            h_cat, w_cat, s_cat = _save_gpu_states(save_states_to, h_chunks, win_chunks, seq_chunks)
-            h_chunks, win_chunks, seq_chunks = [h_cat], [w_cat], [s_cat]
+        if batch_counter % checkpoint_every_batches == 0 and h_chunks:
+            n_flushed = _save_shard(shards_dir, next_shard_idx, h_chunks, win_chunks, seq_chunks, tidx_chunks, tprob_chunks)
+            total_saved_states += n_flushed
+            next_shard_idx += 1
+            h_chunks.clear()
+            win_chunks.clear()
+            seq_chunks.clear()
+            tidx_chunks.clear()
+            tprob_chunks.clear()
+            sync_to_drive(drive_dir)
 
-    h_cat, w_cat, s_cat = _save_gpu_states(save_states_to or "", h_chunks, win_chunks, seq_chunks)
-    if save_states_to and h_cat.numel() > 0:
-        print(f"[GPU Extract] Saved {h_cat.size(0):,} total states -> {save_states_to}", flush=True)
+    if h_chunks:
+        n_flushed = _save_shard(shards_dir, next_shard_idx, h_chunks, win_chunks, seq_chunks, tidx_chunks, tprob_chunks)
+        total_saved_states += n_flushed
+        h_chunks.clear()
+        win_chunks.clear()
+        seq_chunks.clear()
+        tidx_chunks.clear()
+        tprob_chunks.clear()
+        sync_to_drive(drive_dir)
 
-    return h_cat, w_cat, s_cat
+    print(f"[GPU Extract] Total sharded states available: {total_saved_states:,} -> {shards_dir}", flush=True)
 
 
-def train_eagle_on_gpu(
-    h_all: torch.Tensor,
-    win_raw: torch.Tensor,
-    seq_ids: torch.Tensor,
-    epochs: int = 25,
-    batch_size: int = 256,
-    lr: float = 6e-4,
-    d_draft: int = 512,
-    max_vocab: int = 20000,
-    dropout: float = 0.15,
-    weight_decay: float = 0.05,
-) -> Dict[str, float]:
-    """Train EagleMultiTokenHead on CUDA GPU (seconds) and save CPU-ready FP16 checkpoint."""
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    total_n = h_all.size(0)
+def load_sharded_dataset(shards_dir: str, max_vocab: int = 24000, horizon: int = 4):
+    """
+    Load all shards into single pre-allocated CPU tensors (1.0x memory footprint,
+    zero duplicate train/val slice allocation) and build compact vocab mapper.
+    """
+    shard_paths = list_shard_files(shards_dir)
+    if not shard_paths:
+        raise RuntimeError(f"No state shards found in {shards_dir}")
+
+    meta_rows: List[Tuple[str, int, int, bool]] = []
+    extra_counts: Dict[int, int] = {}
+    d_model = 5120
+    total_n = 0
+
+    for sp in shard_paths:
+        d = torch.load(sp, map_location="cpu", weights_only=False)
+        n_s = int(d["h_norm"].size(0))
+        if n_s == 0:
+            continue
+        d_model = int(d["h_norm"].size(1))
+        has_teacher = ("teacher_ids" in d) and ("teacher_probs" in d)
+        meta_rows.append((sp, n_s, int(d["tok_windows"].size(1)), has_teacher))
+        for tid in d["tok_windows"].view(-1).tolist():
+            if 0 <= tid < 151936:
+                extra_counts[tid] = extra_counts.get(tid, 0) + 1
+        total_n += n_s
+        del d
+
     if total_n < 32:
         raise RuntimeError(f"Need >= 32 states to train, got {total_n}")
 
-    extra_counts: Dict[int, int] = {}
-    for tid in win_raw.view(-1).tolist():
-        if 0 <= tid < 151936:
-            extra_counts[tid] = extra_counts.get(tid, 0) + 1
     mapper = EagleVocabMapper.build_from_empirical(max_vocab=max_vocab, extra_counts=extra_counts)
-    # Clamp rare out-of-range special IDs cleanly into <unk>
     idx_to_id_clean = [tid for tid in mapper.idx_to_id if tid == -1 or (0 <= tid < 151936)]
     mapper = EagleVocabMapper(idx_to_id_clean)
-    win_compact = mapper.encode_tensor(win_raw)
+
+    h_all = torch.empty((total_n, d_model), dtype=torch.float16)
+    win_compact = torch.empty((total_n, horizon + 1), dtype=torch.long)
+    seq_ids = torch.empty((total_n,), dtype=torch.long)
+    t_ids_compact = torch.zeros((total_n, horizon, TOP_K_TEACHER), dtype=torch.int32)
+    t_probs_all = torch.zeros((total_n, horizon, TOP_K_TEACHER), dtype=torch.float16)
+
+    offset = 0
+    for sp, n_s, _, has_teacher in meta_rows:
+        d = torch.load(sp, map_location="cpu", weights_only=False)
+        end = offset + n_s
+        h_all[offset:end].copy_(d["h_norm"].half())
+        win_compact[offset:end].copy_(mapper.encode_tensor(d["tok_windows"].long()))
+        seq_ids[offset:end].copy_(d["seq_ids"].long())
+        if has_teacher:
+            t_ids_compact[offset:end].copy_(mapper.encode_tensor(d["teacher_ids"].long()).to(torch.int32))
+            t_probs_all[offset:end].copy_(d["teacher_probs"].half())
+        offset = end
+        del d
+
+    return mapper, h_all, win_compact, seq_ids, t_ids_compact, t_probs_all
+
+
+def build_and_save_svd_warmstart(
+    model_14b,
+    shards_dir: str,
+    drive_dir: Optional[str],
+    d_draft: int,
+    max_vocab: int,
+) -> Optional[str]:
+    """Compute truncated SVD warm-start tensors on GPU right before unloading 14B."""
+    shard_paths = list_shard_files(shards_dir)
+    if not shard_paths:
+        return None
+    extra_counts: Dict[int, int] = {}
+    d_model = 5120
+    for sp in shard_paths:
+        d = torch.load(sp, map_location="cpu", weights_only=False)
+        if d["h_norm"].numel() > 0:
+            d_model = int(d["h_norm"].size(1))
+        for tid in d["tok_windows"].view(-1).tolist():
+            if 0 <= tid < 151936:
+                extra_counts[tid] = extra_counts.get(tid, 0) + 1
+        del d
+
+    mapper = EagleVocabMapper.build_from_empirical(max_vocab=max_vocab, extra_counts=extra_counts)
+    mapper = EagleVocabMapper([tid for tid in mapper.idx_to_id if tid == -1 or (0 <= tid < 151936)])
+
+    dev = model_14b.lm_head.weight.device
+    temp_head = EagleMultiTokenHead(
+        vocab_mapper=mapper, d_model=d_model, d_draft=d_draft, num_blocks=1, enable_feat_proj=True
+    ).to(dev)
+    temp_head.warm_start_from_14b(
+        model_14b.lm_head.weight.detach(),
+        model_14b.get_input_embeddings().weight.detach(),
+        blend_embed=0.25,
+    )
+    svd_path = os.path.join(shards_dir, "svd_warmstart.pt")
+    tmp_path = svd_path + ".tmp"
+    torch.save(
+        {
+            "d_model": d_model,
+            "d_draft": d_draft,
+            "idx_to_id": mapper.idx_to_id,
+            "proj_h": temp_head.proj_h.weight.detach().half().cpu(),
+            "feat_proj": temp_head.feat_proj.weight.detach().half().cpu() if temp_head.feat_proj is not None else None,
+            "tok_emb": temp_head.tok_emb.weight.detach().half().cpu(),
+        },
+        tmp_path,
+    )
+    os.replace(tmp_path, svd_path)
+    if drive_dir:
+        _copy_if_newer(svd_path, os.path.join(drive_dir, "svd_warmstart.pt"))
+    print(f"[Warm-Start] Saved SVD manifold ({mapper.size:,} tokens, d_draft={d_draft}) -> {svd_path}", flush=True)
+    del temp_head
+    return svd_path
+
+
+def train_eagle_v2_on_gpu(
+    shards_dir: str,
+    drive_dir: Optional[str] = None,
+    svd_warmstart_path: Optional[str] = None,
+    epochs: int = 30,
+    batch_size: int = 256,
+    lr: float = 5e-4,
+    d_draft: int = 768,
+    num_blocks: int = 3,
+    max_vocab: int = 24000,
+    dropout: float = 0.12,
+    weight_decay: float = 0.05,
+    kl_weight: float = 0.5,
+    feat_weight: float = 0.25,
+) -> Dict[str, float]:
+    """Train EAGLE-V2 on CUDA GPU with SVD warm-start, KL distillation, and feature loss."""
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    mapper, h_all, win_compact, seq_ids, t_ids_compact, t_probs_all = load_sharded_dataset(
+        shards_dir, max_vocab=max_vocab, horizon=4
+    )
+    total_n = h_all.size(0)
+    horizon = win_compact.size(1) - 1
+
+    # Precompute next-state alignment masks cleanly across contiguous sequence rows
+    valid_next_h = torch.zeros((horizon, total_n), dtype=torch.bool)
+    for k in range(horizon):
+        shift = 1 + k
+        if total_n > shift:
+            valid_next_h[k, : total_n - shift] = seq_ids[: total_n - shift] == seq_ids[shift:]
 
     unique_seqs = sorted(set(seq_ids.tolist()))
     rng = random.Random(42)
     rng.shuffle(unique_seqs)
-    n_val_seqs = max(1, int(round(len(unique_seqs) * 0.12))) if len(unique_seqs) >= 8 else 1
+    n_val_seqs = max(1, int(round(len(unique_seqs) * 0.10))) if len(unique_seqs) >= 10 else 1
     val_set = set(unique_seqs[:n_val_seqs])
     val_mask = torch.tensor([s in val_set for s in seq_ids.tolist()], dtype=torch.bool)
-    train_mask = ~val_mask
-
-    h_train, w_train = h_all[train_mask], win_compact[train_mask]
-    h_val, w_val = h_all[val_mask], win_compact[val_mask]
+    train_indices = torch.nonzero(~val_mask, as_tuple=False).squeeze(1)
+    val_indices = torch.nonzero(val_mask, as_tuple=False).squeeze(1)
 
     model = EagleMultiTokenHead(
-        vocab_mapper=mapper, d_model=h_all.size(1), d_draft=d_draft, dropout=dropout
+        vocab_mapper=mapper,
+        d_model=h_all.size(1),
+        d_draft=d_draft,
+        dropout=dropout,
+        num_blocks=num_blocks,
+        enable_feat_proj=True,
     ).to(device)
-    param_count = sum(p.numel() for p in model.parameters())
 
-    print("=" * 84)
-    print(f"  EAGLE-14B GPU TRAINING ({device})")
-    print("=" * 84)
-    print(f"• Train={h_train.size(0):,} | Val={h_val.size(0):,} | Seqs={len(unique_seqs):,}")
-    print(f"• Compact Vocab={mapper.size:,} | Dropout={dropout:.2f} | LR={lr:.1e} | WD={weight_decay:.2f}")
-    print(f"• Params={param_count:,} (~{param_count * 2 / (1024**2):.1f} MB FP16)", flush=True)
+    svd_candidate = svd_warmstart_path or os.path.join(shards_dir, "svd_warmstart.pt")
+    if svd_candidate and os.path.isfile(svd_candidate):
+        try:
+            svd_d = torch.load(svd_candidate, map_location="cpu", weights_only=False)
+            if (
+                int(svd_d.get("d_draft", 0)) == d_draft
+                and int(svd_d.get("d_model", 0)) == h_all.size(1)
+                and list(svd_d.get("idx_to_id", [])) == mapper.idx_to_id
+            ):
+                with torch.no_grad():
+                    model.proj_h.weight.copy_(svd_d["proj_h"].to(device=device, dtype=torch.float32))
+                    model.tok_emb.weight.copy_(svd_d["tok_emb"].to(device=device, dtype=torch.float32))
+                    if model.feat_proj is not None and svd_d.get("feat_proj") is not None:
+                        model.feat_proj.weight.copy_(svd_d["feat_proj"].to(device=device, dtype=torch.float32))
+                print(f"[Warm-Start] Applied Qwen-14B SVD initialization ({mapper.size:,} tokens).", flush=True)
+        except Exception as exc:
+            print(f"[Warm-Start] Skipped SVD cache ({exc}); using random init.", flush=True)
 
-    horizon = w_train.size(1) - 1
-    step_weights = [1.0 / (1.3 ** k) for k in range(horizon)]
+    inf_params = sum(p.numel() for n, p in model.named_parameters() if not n.startswith("feat_proj."))
+    print("=" * 88)
+    print(f"  EAGLE-V2 GPU TRAINING ({device})")
+    print("=" * 88)
+    print(f"• Train={train_indices.size(0):,} | Val={val_indices.size(0):,} | Seqs={len(unique_seqs):,}")
+    print(f"• Vocab={mapper.size:,} | d_draft={d_draft} | Blocks={num_blocks} | Dropout={dropout:.2f} | LR={lr:.1e}")
+    print(f"• Inference Params={inf_params:,} (~{inf_params * 2 / (1024**2):.1f} MB FP16)", flush=True)
+
+    step_weights = [1.0 / (1.25 ** k) for k in range(horizon)]
     w_sum = sum(step_weights)
     step_weights = [w / w_sum for w in step_weights]
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
-    total_steps = max(1, epochs * math.ceil(h_train.size(0) / batch_size))
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=total_steps, eta_min=lr * 0.05)
+    steps_per_epoch = max(1, math.ceil(train_indices.size(0) / batch_size))
+    total_steps = max(1, epochs * steps_per_epoch)
+    warmup_steps = max(10, int(0.05 * total_steps))
+
+    def lr_lambda(step: int) -> float:
+        if step < warmup_steps:
+            return float(step + 1) / float(warmup_steps)
+        prog = float(step - warmup_steps) / float(max(1, total_steps - warmup_steps))
+        return 0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * prog))
+
+    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
+
+    val_sample_idx = val_indices[: min(4096, val_indices.size(0))]
+    h_val_dev = h_all[val_sample_idx].to(device)
+    w_val_dev = win_compact[val_sample_idx].to(device)
 
     best_top1 = -1.0
     best_val_loss = float("inf")
     best_metrics: Dict[str, float] = {}
 
-    h_val_dev = h_val.to(device)
-    w_val_dev = w_val.to(device)
-
     for ep in range(1, epochs + 1):
         model.train()
-        perm = torch.randperm(h_train.size(0))
+        perm = train_indices[torch.randperm(train_indices.size(0))]
         ep_loss = 0.0
         n_batches = 0
         ss_prob = min(0.25, 0.25 * (ep - 1) / max(1, epochs - 1))
 
-        for start in range(0, h_train.size(0), batch_size):
+        for start in range(0, perm.size(0), batch_size):
             idx = perm[start : start + batch_size]
-            hb = h_train[idx].to(device).float()
-            wb = w_train[idx].to(device)
+            hb = h_all[idx].to(device).float()
+            wb = win_compact[idx].to(device)
 
-            logits_list = model.forward_unrolled(hb, wb, scheduled_sample_prob=ss_prob)
+            logits_list, feats_list = model.forward_unrolled(
+                hb, wb, scheduled_sample_prob=ss_prob, return_features=True
+            )
             loss = torch.tensor(0.0, device=device)
+
             for k, step_logits in enumerate(logits_list):
                 tgt = wb[:, k + 1]
-                ce = F.cross_entropy(step_logits, tgt, ignore_index=0, label_smoothing=0.05)
-                if not torch.isnan(ce):
-                    loss = loss + step_weights[k] * ce
+                ce = F.cross_entropy(step_logits, tgt, ignore_index=0, label_smoothing=0.03)
+                step_loss = ce if not torch.isnan(ce) else torch.tensor(0.0, device=device)
+
+                # Top-16 Teacher KL Distillation
+                if kl_weight > 0.0:
+                    ti = t_ids_compact[idx, k, :].to(device).long()
+                    tp = t_probs_all[idx, k, :].to(device).float()
+                    valid_m = (ti > 0).float()
+                    tp_masked = tp * valid_m
+                    mass = tp_masked.sum(dim=-1, keepdim=True)
+                    has_t = mass.squeeze(-1) > 0.05
+                    if bool(has_t.any()):
+                        norm_tp = tp_masked / mass.clamp(min=1e-6)
+                        logits_m = step_logits.clone()
+                        logits_m[:, 0] = -1e4
+                        gathered_lp = F.log_softmax(logits_m, dim=-1).gather(-1, ti)
+                        kl_rows = (norm_tp * (torch.log(norm_tp.clamp(min=1e-7)) - gathered_lp)).sum(dim=-1)
+                        step_loss = step_loss + kl_weight * kl_rows[has_t].mean()
+
+                # Next-Hidden-State Feature Alignment
+                if feat_weight > 0.0 and model.feat_proj is not None:
+                    mask_h = valid_next_h[k, idx].to(device)
+                    if bool(mask_h.any()):
+                        tgt_g_idx = (idx + 1 + k).clamp(max=total_n - 1)
+                        h_tgt_k = h_all[tgt_g_idx].to(device).float()[mask_h]
+                        pred_h_k = model.feat_proj(feats_list[k][mask_h])
+                        cos_l = (1.0 - F.cosine_similarity(pred_h_k, h_tgt_k, dim=-1)).mean()
+                        l1_l = F.smooth_l1_loss(pred_h_k, h_tgt_k)
+                        step_loss = step_loss + feat_weight * (0.5 * cos_l + 0.5 * l1_l)
+
+                loss = loss + step_weights[k] * step_loss
 
             optimizer.zero_grad()
             loss.backward()
@@ -412,8 +738,7 @@ def train_eagle_on_gpu(
             n_batches += 1
 
         avg_loss = ep_loss / max(1, n_batches)
-        # Evaluate on validation tensor cleanly in chunks if large
-        val_m = evaluate_eagle(model, h_val_dev[:4096], w_val_dev[:4096])
+        val_m = evaluate_eagle(model, h_val_dev, w_val_dev)
 
         improved = (
             ep == 1
@@ -424,14 +749,18 @@ def train_eagle_on_gpu(
             best_top1 = val_m["step1_top1_pct"]
             best_val_loss = val_m["val_loss"]
             best_metrics = {
+                "arch_version": 2.0,
                 "epoch": float(ep),
                 "train_loss": round(avg_loss, 4),
                 **val_m,
-                "train_samples": float(h_train.size(0)),
-                "val_samples": float(h_val.size(0)),
+                "train_samples": float(train_indices.size(0)),
+                "val_samples": float(val_indices.size(0)),
                 "vocab_size": float(mapper.size),
+                "d_draft": float(d_draft),
+                "num_blocks": float(num_blocks),
             }
             model.save_checkpoint(EAGLE_MODEL_PATH, meta=best_metrics)
+            sync_to_drive(drive_dir)
 
         print(
             f"[Epoch {ep:>2}/{epochs}] loss={avg_loss:.4f} | val_loss={val_m['val_loss']:.4f} | "
@@ -440,29 +769,42 @@ def train_eagle_on_gpu(
             flush=True,
         )
 
-    print(f"\n[+] Saved GPU-trained EAGLE-14B head -> {EAGLE_MODEL_PATH} (val step1_top1={best_top1:.1f}%)", flush=True)
+    print(f"\n[+] Saved EAGLE-V2 head -> {EAGLE_MODEL_PATH} (val step1_top1={best_top1:.1f}%)", flush=True)
     return best_metrics
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Kaggle/Colab GPU EAGLE-14B Collector & Trainer")
+    parser = argparse.ArgumentParser(description="Colab/Kaggle GPU EAGLE-V2 Collector & Trainer")
     parser.add_argument("--model-id", type=str, default="Qwen/Qwen2.5-Coder-14B-Instruct")
     parser.add_argument("--dataset", choices=["dolly-15k", "codealpaca", "both"], default="both")
-    parser.add_argument("--num-prompts", type=int, default=1000, help="Number of prompts to collect & extract on GPU")
-    parser.add_argument("--max-tokens", type=int, default=96, help="Max new tokens per prompt")
-    parser.add_argument("--gen-batch-size", type=int, default=6, help="Generation batch size on T4 GPU")
-    parser.add_argument("--epochs", type=int, default=25)
+    parser.add_argument("--num-prompts", type=int, default=3000, help="Prompts to collect & extract on GPU")
+    parser.add_argument("--max-tokens", type=int, default=128, help="Max new tokens per prompt")
+    parser.add_argument("--gen-batch-size", type=int, default=8, help="Generation batch size on GPU")
+    parser.add_argument("--epochs", type=int, default=30)
     parser.add_argument("--batch-size", type=int, default=256)
-    parser.add_argument("--lr", type=float, default=6e-4)
-    parser.add_argument("--dropout", type=float, default=0.15)
+    parser.add_argument("--lr", type=float, default=5e-4)
+    parser.add_argument("--dropout", type=float, default=0.12)
     parser.add_argument("--weight-decay", type=float, default=0.05)
-    parser.add_argument("--d-draft", type=int, default=512)
-    parser.add_argument("--max-vocab", type=int, default=20000)
+    parser.add_argument("--d-draft", type=int, default=768)
+    parser.add_argument("--num-blocks", type=int, default=3)
+    parser.add_argument("--max-vocab", type=int, default=24000)
+    parser.add_argument("--kl-weight", type=float, default=0.5)
+    parser.add_argument("--feat-weight", type=float, default=0.25)
+    parser.add_argument("--drive-dir", type=str, default=None, help="Optional Google Drive folder for auto-resume")
+    parser.add_argument("--states-dir", type=str, default=None, help="Override shard cache directory")
+    parser.add_argument("--train-only", action="store_true", help="Skip 14B collection and train on existing shards")
     args = parser.parse_args()
 
     if not torch.cuda.is_available():
         print("[!] CUDA GPU not detected. Turn on Colab T4 GPU or Kaggle GPU T4 x2.")
         return 1
+
+    drive_dir, shards_dir = resolve_persistence_dirs(args.drive_dir, args.states_dir)
+    sync_from_drive(drive_dir)
+    if drive_dir:
+        print(f"[Drive Sync] Active persistence directory: {drive_dir}", flush=True)
+
+    done_shard_indices = migrate_legacy_states_if_needed(shards_dir)
 
     download_public_dataset(args.dataset)
     with open(INTERNET_PROMPTS_FILE, "r", encoding="utf-8") as f:
@@ -470,49 +812,73 @@ def main() -> int:
 
     existing = load_corpus_records()
     done_prompts: Set[str] = {str(r.get("prompt", "")) for r in existing if r.get("prompt")}
-    done_indices: Set[int] = {int(r["index"]) for r in existing if "index" in r}
+    done_indices: Set[int] = {int(r["index"]) for r in existing if "index" in r} | done_shard_indices
 
     pending: List[Tuple[int, str, str]] = []
-    next_idx = max(done_indices | {99999}) + 1
-    for cat, q in raw_ext:
-        q_str = str(q)
-        if q_str in done_prompts:
-            continue
-        pending.append((next_idx, str(cat), q_str))
-        next_idx += 1
-        if len(pending) >= args.num_prompts:
-            break
+    if not args.train_only:
+        next_idx = max(done_indices | {99999}) + 1
+        for cat, q in raw_ext:
+            q_str = str(q)
+            if q_str in done_prompts:
+                continue
+            pending.append((next_idx, str(cat), q_str))
+            next_idx += 1
+            if len(pending) >= args.num_prompts:
+                break
 
-    states_cache_path = "/kaggle/temp/eagle_gpu_states.pt" if os.path.isdir("/kaggle/temp") else os.path.join(
-        os.path.dirname(EAGLE_MODEL_PATH), "eagle_gpu_states.pt"
-    )
+    svd_warmstart_path: Optional[str] = None
+    svd_drive_file = os.path.join(drive_dir, "svd_warmstart.pt") if drive_dir else None
+    svd_local_file = os.path.join(shards_dir, "svd_warmstart.pt")
+    if svd_drive_file and os.path.isfile(svd_drive_file) and not os.path.isfile(svd_local_file):
+        _copy_if_newer(svd_drive_file, svd_local_file)
 
-    model_14b, tok_14b, _ = load_hf_14b_gpu(args.model_id)
-    h_new, w_new, s_new = collect_and_extract_gpu(
-        model_14b,
-        tok_14b,
-        pending,
-        max_new_tokens=args.max_tokens,
-        horizon=4,
-        gen_batch_size=args.gen_batch_size,
-        save_states_to=states_cache_path,
-    )
+    # Load 14B if collecting prompts OR to compute lightweight SVD warm-start cache on GPU
+    if pending or (not args.train_only and not os.path.isfile(svd_local_file)):
+        model_14b, tok_14b, _ = load_hf_14b_gpu(args.model_id)
+        if pending:
+            collect_and_extract_gpu(
+                model_14b,
+                tok_14b,
+                pending,
+                shards_dir=shards_dir,
+                drive_dir=drive_dir,
+                max_new_tokens=args.max_tokens,
+                horizon=4,
+                gen_batch_size=args.gen_batch_size,
+            )
+        try:
+            svd_warmstart_path = build_and_save_svd_warmstart(
+                model_14b,
+                shards_dir=shards_dir,
+                drive_dir=drive_dir,
+                d_draft=args.d_draft,
+                max_vocab=args.max_vocab,
+            )
+        except Exception as exc:
+            print(f"[Warm-Start] Could not compute SVD warm-start ({exc}); falling back to random init.", flush=True)
+            svd_warmstart_path = None
 
-    # Free 14B VRAM cleanly before training EAGLE head
-    del model_14b
-    torch.cuda.empty_cache()
+        del model_14b
+        import gc
+        gc.collect()
+        torch.cuda.empty_cache()
+    elif os.path.isfile(svd_local_file):
+        svd_warmstart_path = svd_local_file
 
-    train_eagle_on_gpu(
-        h_new,
-        w_new,
-        s_new,
+    train_eagle_v2_on_gpu(
+        shards_dir=shards_dir,
+        drive_dir=drive_dir,
+        svd_warmstart_path=svd_warmstart_path,
         epochs=args.epochs,
         batch_size=args.batch_size,
         lr=args.lr,
         d_draft=args.d_draft,
+        num_blocks=args.num_blocks,
         max_vocab=args.max_vocab,
         dropout=args.dropout,
         weight_decay=args.weight_decay,
+        kl_weight=args.kl_weight,
+        feat_weight=args.feat_weight,
     )
     return 0
 

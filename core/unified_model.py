@@ -655,6 +655,7 @@ class UnifiedForwardEngine:
         self.last_safety_net_count = 0
         self.last_eagle_draft_matches = 0
         self.last_eagle_draft_attempts = 0
+        self.last_eagle_bypass_count = 0
 
         from core.eagle_head import EagleMultiTokenHead
         self.eagle_head = EagleMultiTokenHead.try_load_default()
@@ -988,7 +989,8 @@ class UnifiedForwardEngine:
         max_tokens: int = 150,
         temperature: float = 0.7,
         top_k: int = 40,
-        tokenizer = None
+        tokenizer = None,
+        eagle_bypass: float = 0.0,
     ) -> Iterator[str]:
         """
         Executes pure C++ AVX2 SIMD inference streaming directly from the single-file .myai container.
@@ -1093,6 +1095,8 @@ class UnifiedForwardEngine:
         branch_attempts = [0]
         eagle_matches = [0]
         eagle_attempts = [0]
+        eagle_bypass_count = [0]
+        kv_dirty_at_end = False
         safety_net_activations = [0]
         top_layer_hits = [0]
         layer_05b_hits = [0]
@@ -1846,11 +1850,18 @@ class UnifiedForwardEngine:
         def eagle_draft(h_norm_t: torch.Tensor, current_tok: int, max_draft: int = 4) -> List[Tuple[int, str, str]]:
             """
             Option A: Hidden-State EAGLE Multi-Token Predictor (< 3 ms on CPU).
-            Conditions on the 48-layer normalized 14B hidden state + current token.
+            Conditions on the 48-layer normalized 14B hidden state + current token,
+            using a stepped confidence ramp to avoid low-confidence prose misses.
             """
             if self.eagle_head is None:
                 return []
-            preds = self.eagle_head.predict_draft(h_norm_t, current_tok, max_draft=max_draft, min_prob=0.14)
+            preds = self.eagle_head.predict_draft(
+                h_norm_t,
+                current_tok,
+                max_draft=max_draft,
+                min_prob=0.35,
+                step_thresholds=(0.35, 0.48, 0.58, 0.65),
+            )
             cands = []
             for tid, _ in preds:
                 if tid in EOS_IDS or tid < 0 or tid >= self.vocab_size:
@@ -1929,6 +1940,85 @@ class UnifiedForwardEngine:
         while generated_count < max_tokens and curr_pos < max_ctx:
             if next_tok in EOS_IDS:
                 break
+
+            # Optional Confidence-Bypass: stream ultra-confident EAGLE predictions immediately
+            # without waiting per-token on the 14B sweep, then batch-sync KV cache when done.
+            if eagle_bypass > 0.0 and self.eagle_head is not None:
+                max_bypass = min(6, max_tokens - generated_count, max_ctx - curr_pos)
+                if max_bypass >= 1:
+                    raw_bypass = self.eagle_head.predict_draft(
+                        last_accepted_h_norm,
+                        next_tok,
+                        max_draft=max_bypass,
+                        min_prob=eagle_bypass,
+                        step_thresholds=None,
+                    )
+                    bypass_preds: List[Tuple[int, float]] = []
+                    for tid, b_prob in raw_bypass:
+                        if tid in EOS_IDS or tid < 0 or tid >= self.vocab_size:
+                            break
+                        bypass_preds.append((tid, b_prob))
+
+                    if bypass_preds:
+                        orig_next_tok = next_tok
+                        start_pos = curr_pos
+                        seq_b = [orig_next_tok] + [tid for tid, _ in bypass_preds]
+                        for s_i in range(len(seq_b) - 1):
+                            st1, st2 = seq_b[s_i], seq_b[s_i + 1]
+                            if st1 not in transition_counts:
+                                transition_counts[st1] = {}
+                            transition_counts[st1][st2] = transition_counts[st1].get(st2, 0) + 1
+
+                        for b_tok, b_prob in bypass_preds:
+                            tier_id = classify_token_tier(b_tok)
+                            promote_token_upward(b_tok)
+                            tier_label = record_token_tier(tier_id)
+                            curr_pos += 1
+                            generated_count += 1
+                            next_tok = b_tok
+                            generated_token_ids.append(next_tok)
+                            eagle_bypass_count[0] += 1
+
+                            tok_chunk = self.vocab.decode_token(next_tok) if self.vocab else (
+                                tokenizer.decode_token(next_tok) if hasattr(tokenizer, "decode_token") else tokenizer.decode([next_tok])
+                            )
+                            accumulated_chunks.append(tok_chunk)
+                            yield tok_chunk
+
+                            self.draft_audit_records.append({
+                                "step": generated_count,
+                                "draft_word": tok_chunk,
+                                "draft_05b": tok_chunk,
+                                "source": f"EAGLE-Bypass (p={b_prob:.2f})",
+                                "vocab_tier": tier_label,
+                                "actual_14b": tok_chunk,
+                                "status": "BYPASS",
+                            })
+
+                        if generated_count < max_tokens and curr_pos < max_ctx:
+                            kv_sync_tokens = [orig_next_tok] + [tid for tid, _ in bypass_preds[:-1]]
+                            X_sync = self._run_causal_layers_batch(
+                                kv_sync_tokens,
+                                k_cache,
+                                v_cache,
+                                embed_cache,
+                                start_pos=start_pos,
+                                max_ctx=max_ctx,
+                            )
+                            self.lib.rms_norm_f32(
+                                X_sync[-1].data_ptr(),
+                                self.out_norm_ptr,
+                                x_norm_ptr,
+                                self.d_model,
+                                ctypes.c_float(self.eps),
+                            )
+                            last_accepted_h_norm.copy_(x_norm_buf)
+                            del X_sync
+                            draft_queue.clear()
+                            continue
+                        else:
+                            kv_dirty_at_end = True
+                            break
 
             # Replenish multi-token draft queue: PLD -> EAGLE-14B Hidden Head -> Transition Chain
             if not draft_queue:
@@ -2052,7 +2142,7 @@ class UnifiedForwardEngine:
                 draft_queue.clear()
 
         # Persist full turn prefix in memory for instant multi-turn KV reuse
-        if curr_pos > len(prompt_tokens) and len(generated_token_ids) >= 1:
+        if not kv_dirty_at_end and curr_pos > len(prompt_tokens) and len(generated_token_ids) >= 1:
             cached_turn_toks = prompt_tokens + generated_token_ids[:-1]
             if len(cached_turn_toks) == curr_pos and curr_pos <= max_ctx:
                 self._mem_prefix_tokens = cached_turn_toks
@@ -2067,6 +2157,7 @@ class UnifiedForwardEngine:
         self.last_branch_attempts = branch_attempts[0]
         self.last_eagle_draft_matches = eagle_matches[0]
         self.last_eagle_draft_attempts = eagle_attempts[0]
+        self.last_eagle_bypass_count = eagle_bypass_count[0]
         self.last_safety_net_count = safety_net_activations[0]
         self.last_top_layer_hits = top_layer_hits[0]
         self.last_layer_05b_hits = layer_05b_hits[0]

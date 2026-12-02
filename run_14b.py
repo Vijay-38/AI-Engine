@@ -307,7 +307,8 @@ def execute_unified_14b(
     max_tokens: int = 512,
     num_ctx: int = 1024,
     num_threads: Optional[int] = None,
-    tokenizer = None
+    tokenizer = None,
+    eagle_bypass: float = 0.0,
 ):
     """
     Executes 14B directly from the Single-File Optimized Model Container (.myai).
@@ -389,7 +390,8 @@ def execute_unified_14b(
     for chunk in engine.stream_tokens_text(
         prompt,
         max_tokens=max_tokens,
-        tokenizer=tokenizer
+        tokenizer=tokenizer,
+        eagle_bypass=eagle_bypass,
     ):
         sys.stdout.write(chunk)
         sys.stdout.flush()
@@ -415,6 +417,9 @@ def execute_unified_14b(
         e_hit = getattr(engine, "last_eagle_draft_matches", 0)
         e_pct = (e_hit / max(e_att, 1)) * 100.0 if e_att > 0 else 0.0
         stopwatch.add_metric("EAGLE-14B Hidden Head", f"{e_hit}/{e_att} matched ({e_pct:.1f}% accuracy)")
+    e_byp = getattr(engine, "last_eagle_bypass_count", 0)
+    if e_byp > 0:
+        stopwatch.add_metric("EAGLE-14B Bypass", f"{e_byp} tokens (instant high-confidence stream, threshold={eagle_bypass:.2f})")
     t1_hits = getattr(engine, "last_top_layer_hits", 0)
     t2_hits = getattr(engine, "last_layer_05b_hits", 0)
     t3_hits = getattr(engine, "last_learned_layer_hits", 0)
@@ -441,6 +446,7 @@ def execute_unified_14b(
 
         matches = 0
         mismatches = 0
+        bypass_count = 0
         pld_matches = 0
         eagle_matches = 0
         pool_matches = 0
@@ -463,13 +469,17 @@ def execute_unified_14b(
             elif status == "MISMATCH":
                 mismatches += 1
                 status_str = f"{Color.RED}{Color.BOLD}❌ MISMATCH{Color.RESET} ({source})"
+            elif status == "BYPASS":
+                bypass_count += 1
+                status_str = f"{Color.CYAN}{Color.BOLD}⚡ BYPASS{Color.RESET} ({source})"
             else:
                 status_str = f"{Color.YELLOW}{status}{Color.RESET}"
             print(f"{step:<6} | {draft_w:<20} | {actual_w:<20} | {v_tier:<24} | {status_str}")
 
         print(f"{'-'*99}")
-        total = matches + mismatches
-        match_pct = (matches / max(total, 1)) * 100.0
+        verified_total = matches + mismatches
+        total = verified_total + bypass_count
+        match_pct = (matches / max(verified_total, 1)) * 100.0
         print(f"• Total Words Audited:        {Color.BOLD}{total}{Color.RESET}")
         print(f"• Hybrid Matches (Accepted):  {Color.GREEN}{Color.BOLD}{matches} ({match_pct:.1f}%){Color.RESET}")
         if pld_matches > 0:
@@ -478,6 +488,8 @@ def execute_unified_14b(
             print(f"  └─ EAGLE-14B Hidden Predictor:  {Color.GREEN}{eagle_matches}{Color.RESET}")
         if pool_matches > 0:
             print(f"  └─ Tier 2 14B Forward Transition: {Color.CYAN}{pool_matches}{Color.RESET}")
+        if bypass_count > 0:
+            print(f"• EAGLE-14B Instant Bypass:   {Color.CYAN}{Color.BOLD}{bypass_count} tokens (high-confidence skip){Color.RESET}")
         print(f"• Hybrid Mismatches (Rejected): {Color.RED}{Color.BOLD}{mismatches} ({100.0 - match_pct:.1f}%){Color.RESET}")
         print(f"• 4-Layer Membership (All {t_sum} Tokens = 100%):")
         print(f"  ├─ Tier 1 (Top Layer / Hot 32):           {Color.GREEN}{t1_hits:>4}{Color.RESET} tokens ({(t1_hits / t_sum) * 100.0:.1f}%)")
@@ -1414,6 +1426,7 @@ def main():
     parser.add_argument("--pruned-32l", action="store_true", help="Plan B: Block Influence 32-layer 14B profile (< 2.85 GB, 100%% inside 4 GB DRAM)")
     parser.add_argument("--myai", type=str, default=None, help="Path to single unified .myai model file (eliminates layer slices)")
     parser.add_argument("--bitnet", action="store_true", help="Enable Multiplication-Free BitNet 1.58-Bit (Ternary {-1, 0, +1}) acceleration")
+    parser.add_argument("--eagle-bypass", type=float, default=0.0, help="Confidence threshold (e.g. 0.85) for instant EAGLE-14B token bypass without per-token 14B wait (default: 0.0 = off)")
     args = parser.parse_args()
 
     # If --serve is passed, launch OpenAI-compatible REST server directly
@@ -1526,7 +1539,8 @@ def main():
                 max_tokens=args.max_tokens,
                 num_ctx=args.ctx,
                 num_threads=args.threads,
-                tokenizer=tokenizer
+                tokenizer=tokenizer,
+                eagle_bypass=args.eagle_bypass,
             )
             return
 
@@ -1546,7 +1560,8 @@ def main():
                     max_tokens=args.max_tokens,
                     num_ctx=args.ctx,
                     num_threads=args.threads,
-                    tokenizer=tokenizer
+                    tokenizer=tokenizer,
+                    eagle_bypass=args.eagle_bypass,
                 )
             except KeyboardInterrupt:
                 print(f"\n{Color.YELLOW}Interrupted. Exiting...{Color.RESET}\n")
