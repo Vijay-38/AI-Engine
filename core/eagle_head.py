@@ -90,8 +90,9 @@ class EagleVocabMapper:
 class EagleStepBlock(nn.Module):
     """Compact residual SwiGLU step refinement block at d_draft width."""
 
-    def __init__(self, d_draft: int):
+    def __init__(self, d_draft: int, dropout: float = 0.0):
         super().__init__()
+        self.dropout = float(dropout)
         self.norm = nn.LayerNorm(d_draft)
         self.w_gate_up = nn.Linear(d_draft, d_draft * 2, bias=False)
         self.w_down = nn.Linear(d_draft, d_draft, bias=False)
@@ -99,7 +100,13 @@ class EagleStepBlock(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         h = self.norm(x)
         g, u = self.w_gate_up(h).chunk(2, dim=-1)
-        return x + self.w_down(F.silu(g) * u)
+        act = F.silu(g) * u
+        if self.dropout > 0.0 and self.training:
+            act = F.dropout(act, p=self.dropout, training=True)
+        out = self.w_down(act)
+        if self.dropout > 0.0 and self.training:
+            out = F.dropout(out, p=self.dropout, training=True)
+        return x + out
 
 
 class EagleMultiTokenHead(nn.Module):
@@ -116,10 +123,12 @@ class EagleMultiTokenHead(nn.Module):
         vocab_mapper: EagleVocabMapper,
         d_model: int = 5120,
         d_draft: int = 512,
+        dropout: float = 0.0,
     ):
         super().__init__()
         self.d_model = int(d_model)
         self.d_draft = int(d_draft)
+        self.dropout = float(dropout)
         self.vocab_mapper = vocab_mapper
         v_size = vocab_mapper.size
 
@@ -129,7 +138,7 @@ class EagleMultiTokenHead(nn.Module):
         nn.init.normal_(self.tok_emb.weight, mean=0.0, std=self.d_draft ** -0.5)
         self.fuse = nn.Linear(self.d_draft * 2, self.d_draft, bias=False)
         self.fuse_norm = nn.LayerNorm(self.d_draft)
-        self.step_block = EagleStepBlock(self.d_draft)
+        self.step_block = EagleStepBlock(self.d_draft, dropout=self.dropout)
         self.out_norm = nn.LayerNorm(self.d_draft)
         self.lm_head = nn.Linear(self.d_draft, v_size, bias=False)
         # Weight tying halves parameter footprint & stabilizes small-sample training
@@ -138,7 +147,10 @@ class EagleMultiTokenHead(nn.Module):
 
     def init_state(self, h_norm_14b: torch.Tensor) -> torch.Tensor:
         """Project 14B normalized hidden state (..., d_model) into d_draft space."""
-        return self.h_norm(self.proj_h(h_norm_14b))
+        h = self.h_norm(self.proj_h(h_norm_14b))
+        if self.dropout > 0.0 and self.training:
+            h = F.dropout(h, p=self.dropout, training=True)
+        return h
 
     def step(
         self,
@@ -147,9 +159,16 @@ class EagleMultiTokenHead(nn.Module):
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Advance one autoregressive draft step and emit compact vocab logits."""
         e = self.tok_emb(prev_tok_compact)
+        if self.dropout > 0.0 and self.training:
+            e = F.dropout(e, p=self.dropout, training=True)
         mixed = self.fuse_norm(F.silu(self.fuse(torch.cat([state, e], dim=-1))))
+        if self.dropout > 0.0 and self.training:
+            mixed = F.dropout(mixed, p=self.dropout, training=True)
         next_state = self.step_block(state + mixed)
-        logits = self.lm_head(self.out_norm(next_state))
+        out_feat = self.out_norm(next_state)
+        if self.dropout > 0.0 and self.training:
+            out_feat = F.dropout(out_feat, p=self.dropout, training=True)
+        logits = self.lm_head(out_feat)
         return next_state, logits
 
     def forward_unrolled(
@@ -257,6 +276,7 @@ class EagleMultiTokenHead(nn.Module):
         payload = {
             "d_model": self.d_model,
             "d_draft": self.d_draft,
+            "dropout": self.dropout,
             "idx_to_id": self.vocab_mapper.idx_to_id,
             "state_dict": {k: v.half().cpu() for k, v in self.state_dict().items()},
             "meta": meta if meta is not None else self.meta,
@@ -273,6 +293,7 @@ class EagleMultiTokenHead(nn.Module):
             vocab_mapper=mapper,
             d_model=int(payload["d_model"]),
             d_draft=int(payload["d_draft"]),
+            dropout=float(payload.get("dropout", 0.0)),
         )
         fp32_state = {k: v.float() for k, v in payload["state_dict"].items()}
         model.load_state_dict(fp32_state, strict=True)

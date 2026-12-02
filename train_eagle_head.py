@@ -56,12 +56,12 @@ HF_DATASET_URLS = {
 
 
 def download_public_dataset(choice: str) -> List[Tuple[str, str]]:
-    """Download public Hugging Face prompt datasets and save deduplicated prompts."""
+    """Download public Hugging Face prompt datasets and save interleaved deduplicated prompts."""
     import requests
 
     os.makedirs(DATASETS_DIR, exist_ok=True)
     targets = ["dolly-15k", "codealpaca"] if choice == "both" else [choice]
-    prompts_out: List[Tuple[str, str]] = []
+    per_source: List[List[Tuple[str, str]]] = []
     seen: Set[str] = set()
 
     for name in targets:
@@ -81,6 +81,7 @@ def download_public_dataset(choice: str) -> List[Tuple[str, str]]:
         else:
             print(f"[Download] Using cached {local_path}", flush=True)
 
+        source_items: List[Tuple[str, str]] = []
         if fname.endswith(".jsonl"):
             with open(local_path, "r", encoding="utf-8") as f:
                 for line in f:
@@ -96,11 +97,10 @@ def download_public_dataset(choice: str) -> List[Tuple[str, str]]:
                     cat = str(row.get("category", name)).strip() or name
                     if not instr:
                         continue
-                    # Keep prompts compact enough for fast ctx=512 prefill
                     prompt = f"{instr}\n\nContext: {ctx[:600]}" if ctx else instr
                     if prompt not in seen:
                         seen.add(prompt)
-                        prompts_out.append((cat, prompt))
+                        source_items.append((cat, prompt))
         else:
             with open(local_path, "r", encoding="utf-8") as f:
                 rows = json.load(f)
@@ -112,11 +112,20 @@ def download_public_dataset(choice: str) -> List[Tuple[str, str]]:
                 prompt = f"{instr}\n\nInput: {inp[:600]}" if inp else instr
                 if prompt not in seen:
                     seen.add(prompt)
-                    prompts_out.append((name, prompt))
+                    source_items.append((name, prompt))
+        per_source.append(source_items)
+
+    # Interleave sources evenly (e.g., 50/50 dolly-15k + codealpaca) so partial runs stay balanced
+    prompts_out: List[Tuple[str, str]] = []
+    max_len = max((len(lst) for lst in per_source), default=0)
+    for idx in range(max_len):
+        for lst in per_source:
+            if idx < len(lst):
+                prompts_out.append(lst[idx])
 
     with open(INTERNET_PROMPTS_FILE, "w", encoding="utf-8") as f:
         json.dump(prompts_out, f)
-    print(f"[Download] Indexed {len(prompts_out):,} unique internet prompts -> {INTERNET_PROMPTS_FILE}", flush=True)
+    print(f"[Download] Indexed {len(prompts_out):,} balanced internet prompts -> {INTERNET_PROMPTS_FILE}", flush=True)
     return prompts_out
 
 
@@ -494,11 +503,13 @@ def evaluate_eagle(model: EagleMultiTokenHead, h_val: torch.Tensor, w_val: torch
     model.eval()
     hb = h_val.float()
     logits_list = model.forward_unrolled(hb, w_val, scheduled_sample_prob=0.0)
-    val_loss = float(F.cross_entropy(logits_list[0], w_val[:, 1], ignore_index=0).item())
-
     # Step 1 top-1 and top-2 accuracy (on valid non-zero targets)
     tgt1 = w_val[:, 1]
     valid1 = tgt1 > 0
+    if bool(valid1.any()):
+        val_loss = float(F.cross_entropy(logits_list[0], w_val[:, 1], ignore_index=0).item())
+    else:
+        val_loss = 0.0
     logits1 = logits_list[0].clone()
     logits1[:, 0] = -1e9
     top2 = logits1.topk(2, dim=-1).indices
