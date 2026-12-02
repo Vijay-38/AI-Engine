@@ -27,9 +27,28 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from core.hardware import enable_all_cpu_cores
 from core.tokenizer import get_tokenizer
 from core.usage_tiers import UsageTierEngine, LEARNED_14B_FILE
+from core.eagle_head import CORPUS_14B_FILE
 
 
-QUESTIONS_100: List[Tuple[str, str]] = [
+def append_corpus_record(q_idx: int, category: str, prompt: str, gen_ids: List[int]) -> None:
+    """Append sequential (prompt, generated_token_ids) sample to corpus_14b.jsonl for EAGLE training."""
+    if not gen_ids:
+        return
+    try:
+        os.makedirs(os.path.dirname(CORPUS_14B_FILE), exist_ok=True)
+        rec = {
+            "index": int(q_idx),
+            "category": category,
+            "prompt": prompt,
+            "token_ids": [int(t) for t in gen_ids],
+        }
+        with open(CORPUS_14B_FILE, "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec) + "\n")
+    except Exception:
+        pass
+
+
+QUESTIONS_BANK: List[Tuple[str, str]] = [
     # --- 1. Python & Data Structures (1-20) ---
     ("python", "Write a Python function to reverse a singly linked list in-place."),
     ("python", "Implement a thread-safe LRU cache in Python with O(1) get and put."),
@@ -139,7 +158,239 @@ QUESTIONS_100: List[Tuple[str, str]] = [
     ("general", "Explain how write-ahead logging (WAL) guarantees crash recovery."),
     ("general", "Give a clear checklist for reviewing Python code for edge cases and readability."),
     ("general", "Summarize tradeoffs between monoliths and modular microservices."),
+
+    # --- 6. Web Backend, APIs & Databases (101-140) ---
+    ("web_api", "Write a FastAPI endpoint with Pydantic validation and proper HTTP error codes."),
+    ("web_api", "Explain JWT access tokens vs refresh tokens and secure storage practices."),
+    ("web_api", "Compare offset pagination vs cursor-based pagination in SQL APIs."),
+    ("web_api", "Write a Python SQLite snippet using parameterized queries to prevent SQL injection."),
+    ("web_api", "Explain how CORS preflight OPTIONS requests work in browsers."),
+    ("web_api", "Implement a webhook signature verifier using HMAC-SHA256 in Python."),
+    ("web_api", "Compare WebSockets, Server-Sent Events (SSE), and long polling."),
+    ("web_api", "Design a database schema for a multi-tenant SaaS application with role-based access."),
+    ("web_api", "Explain N+1 query problems in ORMs and how eager loading fixes them."),
+    ("web_api", "Write an SQL CTE query to compute running totals and month-over-month growth."),
+    ("web_api", "Explain optimistic vs pessimistic locking in PostgreSQL transactions."),
+    ("web_api", "Implement exponential backoff with jitter for HTTP client retries in Python."),
+    ("web_api", "Explain Redis cache-aside vs write-through caching strategies and cache stampede prevention."),
+    ("web_api", "Write a GraphQL schema and resolver overview for a blog with comments."),
+    ("web_api", "Explain idempotency keys in REST POST endpoints and how to store responses."),
+    ("web_api", "Compare SQL LEFT JOIN, INNER JOIN, and CROSS JOIN with small table examples."),
+    ("web_api", "Write a FastAPI middleware that logs request latency and adds a correlation ID header."),
+    ("web_api", "Explain database indexing B-tree composite key order (leftmost prefix rule)."),
+    ("web_api", "How do HTTP ETags and Cache-Control headers enable conditional GET 304 responses?"),
+    ("web_api", "Explain connection pooling benefits and how max pool size relates to DB CPU cores."),
+    ("web_api", "Write a Python async generator to stream large CSV download responses in chunks."),
+    ("web_api", "Compare OAuth 2.0 Authorization Code flow with PKCE vs Client Credentials flow."),
+    ("web_api", "Explain database sharding strategies (hash vs range vs directory-based)."),
+    ("web_api", "How do deadlocks happen in concurrent SQL updates and how do you avoid them?"),
+    ("web_api", "Write an SQL query to find duplicate email rows and keep only the lowest ID."),
+    ("web_api", "Explain health check endpoints: liveness vs readiness probes in web services."),
+    ("web_api", "Compare REST API versioning approaches: URI path, query param, and Accept header."),
+    ("web_api", "Explain password hashing with Argon2id or bcrypt and why salts matter."),
+    ("web_api", "Write a Python function to safely parse and sanitize uploaded filenames."),
+    ("web_api", "Explain PostgreSQL EXPLAIN ANALYZE output: Seq Scan vs Index Only Scan."),
+    ("web_api", "Implement token sliding-window rate limiting with Redis sorted sets conceptually."),
+    ("web_api", "Compare SOAP, REST, and gRPC serialization and contract evolution."),
+    ("web_api", "Explain schema migration best practices for zero-downtime column renames."),
+    ("web_api", "Write a Django or SQLAlchemy transaction example handling integrity errors cleanly."),
+    ("web_api", "How does CDN edge caching handle dynamic vs static assets with Vary headers?"),
+    ("web_api", "Explain CSRF double-submit cookie vs SameSite cookie attribute protection."),
+    ("web_api", "Write a Python Flask route that handles JSON POST requests and returns streamed status."),
+    ("web_api", "Compare UUIDv4 vs UUIDv7 / ULID for database primary key index locality."),
+    ("web_api", "Explain distributed tracing spans, trace IDs, and OpenTelemetry context propagation."),
+    ("web_api", "How do graceful server shutdowns drain active HTTP requests without dropping clients?"),
+
+    # --- 7. Frontend, JavaScript, TypeScript, HTML & CSS (141-180) ---
+    ("web_js", "Implement debounce and throttle utility functions in modern TypeScript."),
+    ("web_js", "Explain the JavaScript event loop: call stack, microtask queue, and macrotask queue."),
+    ("web_js", "Write a React custom hook useFetch with loading, error state, and AbortController cleanup."),
+    ("web_js", "Compare TypeScript interface vs type alias and union discrimination."),
+    ("web_js", "Explain React useMemo and useCallback: when they help and when they hurt."),
+    ("web_js", "Write a TypeScript generic function for deep cloning plain JSON-like objects safely."),
+    ("web_js", "Compare CSS Flexbox vs CSS Grid with practical layout examples."),
+    ("web_js", "Explain Promise.all, Promise.allSettled, Promise.race, and Promise.any differences."),
+    ("web_js", "Write a vanilla JS infinite scroll listener using IntersectionObserver cleanly."),
+    ("web_js", "Explain React key prop importance in lists and bugs caused by array index keys."),
+    ("web_js", "Compare localStorage, sessionStorage, IndexedDB, and HttpOnly cookies."),
+    ("web_js", "Write a CSS responsive card grid layout without media queries using auto-fit and minmax."),
+    ("web_js", "Explain JavaScript closures and how they can accidentally capture stale state."),
+    ("web_js", "Write a TypeScript Partial, Pick, Omit, and Record utility type examples."),
+    ("web_js", "Compare Server-Side Rendering (SSR), Static Site Generation (SSG), and Client Rendering."),
+    ("web_js", "Explain browser Critical Rendering Path: DOM, CSSOM, layout, paint, and composite."),
+    ("web_js", "Write a clean accessible modal dialog in HTML/JS supporting Escape key and focus trap."),
+    ("web_js", "Compare JavaScript Map vs plain Object and Set vs Array lookup behavior."),
+    ("web_js", "Explain Core Web Vitals (LCP, INP, CLS) and how to improve each one."),
+    ("web_js", "Write an async retry wrapper around fetch() in TypeScript with timeout via AbortSignal."),
+    ("web_js", "Explain Shadow DOM encapsulation and Web Components lifecycle callbacks."),
+    ("web_js", "Compare Redux, Zustand, and React Context for client state management."),
+    ("web_js", "Write a pure JS function to format bytes (KB, MB, GB) cleanly with units."),
+    ("web_js", "Explain Content Security Policy (CSP) headers and nonce-based inline scripts."),
+    ("web_js", "Write a React controlled form component with field-level validation feedback."),
+    ("web_js", "Compare ESM import/export vs CommonJS require() resolution semantics."),
+    ("web_js", "Explain virtualized lists (windowing) for rendering 100,000 table rows smoothly."),
+    ("web_js", "Write a CSS dark mode theme setup using custom properties and prefers-color-scheme."),
+    ("web_js", "Explain TypeScript satisfies operator vs type annotations with an object config."),
+    ("web_js", "Write a clean drag-and-drop file upload handler in browser JavaScript."),
+    ("web_js", "Compare Web Workers vs Service Workers use cases in web applications."),
+    ("web_js", "Explain event bubbling, capturing, and event delegation patterns in DOM."),
+    ("web_js", "Write a JavaScript function to parse query parameters cleanly using URLSearchParams."),
+    ("web_js", "Explain tree-shaking in Vite/Webpack and why side-effectful imports block it."),
+    ("web_js", "Compare SVG vs HTML5 Canvas for interactive data charts."),
+    ("web_js", "Write a TypeScript Result<T, E> discriminated union error-handling pattern."),
+    ("web_js", "Explain CSS stacking contexts and why z-index sometimes stops working."),
+    ("web_js", "Write an async queue concurrency limiter in JavaScript limiting to N parallel tasks."),
+    ("web_js", "Explain browser Same-Origin Policy and iframe sandbox restrictions."),
+    ("web_js", "Compare Playwright vs Cypress architectures for end-to-end browser testing."),
+
+    # --- 8. DevOps, Linux, Cloud, Git & Shell (181-220) ---
+    ("devops", "Write a clean multi-stage Dockerfile for a production Python FastAPI app."),
+    ("devops", "Explain Linux file permissions: chmod octal digits, setuid, setgid, and sticky bit."),
+    ("devops", "Compare git merge, git rebase, and git squash merges in team workflows."),
+    ("devops", "Write a bash script that safely backs up a directory with timestamp and error exit."),
+    ("devops", "Explain Kubernetes Pod, Deployment, Service, and Ingress roles clearly."),
+    ("devops", "Configure an Nginx reverse proxy snippet for WebSocket and gzip support."),
+    ("devops", "Compare systemd service Restart=always vs Restart=on-failure configurations."),
+    ("devops", "Explain how SSH public-key authentication and ssh-agent forwarding work."),
+    ("devops", "Write common awk and sed one-liners for extracting and transforming log columns."),
+    ("devops", "Explain Linux signals: SIGTERM vs SIGKILL vs SIGHUP and graceful cleanup."),
+    ("devops", "Compare Terraform state locking vs Pulumi state backends in IaC workflows."),
+    ("devops", "Write a GitHub Actions CI workflow YAML for Python lint, pytest, and caching."),
+    ("devops", "Explain L4 vs L7 load balancing and TLS termination tradeoffs."),
+    ("devops", "Use git bisect conceptually to pinpoint the exact commit introducing a regression."),
+    ("devops", "Explain Docker volumes vs bind mounts vs tmpfs mounts for container persistence."),
+    ("devops", "Write PowerShell commands to inspect top memory-using processes and open TCP ports."),
+    ("devops", "Explain Linux cgroups and namespaces as the building blocks of containers."),
+    ("devops", "Compare Prometheus pull-based metrics scraping vs push-based log shipping."),
+    ("devops", "Explain NAT, CIDR subnet masks, and private IPv4 ranges concisely."),
+    ("devops", "Write a regular expression that validates IPv4 addresses or ISO dates cleanly."),
+    ("devops", "Compare rolling updates vs immutable infrastructure deployments on cloud VMs."),
+    ("devops", "Explain how Linux cron expressions work and common scheduling pitfalls."),
+    ("devops", "Write a bash loop using find and xargs -0 to safely process filenames with spaces."),
+    ("devops", "Explain DNS record types: A, AAAA, CNAME, MX, TXT, and NS."),
+    ("devops", "Compare object storage (S3) vs block storage (EBS) vs shared filesystem (EFS)."),
+    ("devops", "Explain how curl -v flags help diagnose TLS, DNS, and HTTP redirect issues."),
+    ("devops", "Write a clean Makefile with phony targets for build, test, lint, and clean."),
+    ("devops", "Explain git reflog and how to recover accidentally deleted branches or commits."),
+    ("devops", "Compare secret management via environment variables vs Vault / KMS mounted secrets."),
+    ("devops", "Explain Linux swap space, swappiness tuning, and OOM killer behavior."),
+    ("devops", "Write a jq filter to extract filtered nested fields from an array of JSON logs."),
+    ("devops", "Explain Terraform plan vs apply and handling configuration drift."),
+    ("devops", "Compare Alpine vs Debian slim base images for Python/C++ binary compatibility."),
+    ("devops", "Explain mTLS (mutual TLS) for service-to-service zero-trust authentication."),
+    ("devops", "Write a bash trap handler to remove temporary files reliably on script exit."),
+    ("devops", "Explain Kubernetes HorizontalPodAutoscaler metrics and readiness startup delays."),
+    ("devops", "Compare rsync flags -avz --delete for incremental remote synchronization."),
+    ("devops", "Explain Linux inodes, hard links vs symbolic links, and orphaned open files."),
+    ("devops", "Write a PowerShell script block to measure execution time and format JSON output."),
+    ("devops", "Explain CI/CD artifact signing, SBOMs, and supply-chain dependency pinning."),
+
+    # --- 9. Multi-Language Systems: C++, Rust, Go & Concurrency (221-260) ---
+    ("lang_sys", "Explain Go goroutines, channels, and select statements with a worker pool example."),
+    ("lang_sys", "Explain Rust ownership, borrowing rules, and why the borrow checker prevents data races."),
+    ("lang_sys", "Write a C++ RAII smart pointer wrapper using unique_ptr custom deleter."),
+    ("lang_sys", "Compare C++ std::vector vs std::deque vs std::list cache and allocation behavior."),
+    ("lang_sys", "Explain Go context.Context cancellation and timeout propagation across calls."),
+    ("lang_sys", "Write a Rust enum + match state machine for parsing simple commands."),
+    ("lang_sys", "Compare C++ move semantics (std::move, rvalue references) vs copy constructors."),
+    ("lang_sys", "Explain Java/JVM garbage collection generational hypothesis (Young vs Old Gen)."),
+    ("lang_sys", "Write a Go HTTP server with graceful Shutdown on SIGINT."),
+    ("lang_sys", "Compare Rust Result<T, E> and Option<T> combinators (map, and_then, unwrap_or)."),
+    ("lang_sys", "Explain C++ constexpr, consteval, and compile-time optimization benefits."),
+    ("lang_sys", "Compare Go interfaces (implicit structural typing) vs Rust traits (explicit impl)."),
+    ("lang_sys", "Write a C++ template function with SFINAE or C++20 concepts constraint."),
+    ("lang_sys", "Explain memory ordering in atomics: relaxed, acquire-release, and seq_cst."),
+    ("lang_sys", "Compare static linking vs dynamic shared library (.dll/.so) deployment tradeoffs."),
+    ("lang_sys", "Write a Python ctypes wrapper calling a C shared library function taking a float pointer."),
+    ("lang_sys", "Explain ABA problem in lock-free stacks and how tagged pointers solve it."),
+    ("lang_sys", "Compare C++ virtual dispatch vtable overhead vs CRTP static polymorphism."),
+    ("lang_sys", "Write a Go unit test using table-driven tests and subtests (t.Run)."),
+    ("lang_sys", "Explain Rust lifetimes ('a) in structs holding string slices."),
+    ("lang_sys", "Compare coroutines / async-await state machines vs OS threads for 10k connections."),
+    ("lang_sys", "Write a C++ OpenMP parallel reduction loop summing a large array safely."),
+    ("lang_sys", "Explain false dependencies and branch prediction misses in tight C++ loops."),
+    ("lang_sys", "Compare Go sync.Mutex, sync.RWMutex, and sync.WaitGroup use cases."),
+    ("lang_sys", "Explain endianness (little-endian vs big-endian) when parsing binary network headers."),
+    ("lang_sys", "Write a C struct memory alignment example showing padding savings by reordering fields."),
+    ("lang_sys", "Compare Python NumPy vectorized C loops vs pure Python list comprehensions."),
+    ("lang_sys", "Explain Rust Send and Sync marker traits cleanly."),
+    ("lang_sys", "Write a C++ mmap/MapViewOfFile wrapper overview handling errors safely."),
+    ("lang_sys", "Compare Go defer semantics (LIFO, argument evaluation time) vs Python finally."),
+    ("lang_sys", "Explain stack overflow causes in deep recursion and how tail-call optimization works."),
+    ("lang_sys", "Write a clean C++ circular queue (ring buffer) template of fixed capacity."),
+    ("lang_sys", "Compare JSON parsing performance strategies: DOM tree vs streaming SAX/pull parser."),
+    ("lang_sys", "Explain IEEE 754 floating-point precision loss (why 0.1 + 0.2 != 0.3)."),
+    ("lang_sys", "Write a Rust iterator pipeline filtering, mapping, and collecting cleanly."),
+    ("lang_sys", "Explain undefined behavior (UB) in C/C++ with integer overflow and dangling pointers."),
+    ("lang_sys", "Compare Go slices (len, cap, backing array append pitfalls) vs fixed arrays."),
+    ("lang_sys", "Write a C++ std::condition_variable producer/consumer wait loop avoiding spurious wakeups."),
+    ("lang_sys", "Explain UTF-8 variable-length encoding vs UTF-16 code units and byte indexing bugs."),
+    ("lang_sys", "Compare WebAssembly (WASM) sandbox model vs native machine code execution."),
+
+    # --- 10. Real-World Engineering, Testing, Debugging & Daily Q&A (261-300) ---
+    ("practical", "Explain SOLID software design principles concisely with short code analogies."),
+    ("practical", "Compare unit tests, integration tests, contract tests, and end-to-end tests."),
+    ("practical", "Write pytest fixtures and parametrized tests for validating an edge-case parser."),
+    ("practical", "Explain strategy, factory, observer, and adapter design patterns briefly."),
+    ("practical", "How should you handle timezones cleanly in databases and backend APIs (UTC + IANA)?"),
+    ("practical", "Explain structured JSON logging vs plain text logs for production debugging."),
+    ("practical", "Write a Python script using pathlib and csv to clean and deduplicate rows safely."),
+    ("practical", "How do you systematically debug a flaky test that passes locally but fails in CI?"),
+    ("practical", "Explain dependency injection and why it makes code easier to unit test with mocks."),
+    ("practical", "Compare semantic search (vector embeddings) vs BM25 keyword search (hybrid RAG)."),
+    ("practical", "Explain feature flags and safe progressive rollout patterns for risky features."),
+    ("practical", "Write a Python regex helper to mask emails and phone numbers in log strings."),
+    ("practical", "How do you design idempotent batch ETL jobs that handle partial failures cleanly?"),
+    ("practical", "Compare Parquet columnar storage vs CSV/JSON for analytics query speed and compression."),
+    ("practical", "Explain memory profiling tools in Python (tracemalloc) and finding reference leaks."),
+    ("practical", "Write a clean Python state-machine class for an order workflow (created -> paid -> shipped)."),
+    ("practical", "Explain backpressure in streaming data pipelines and bounded queues."),
+    ("practical", "Compare synchronous request-response vs async message queues (RabbitMQ/Kafka)."),
+    ("practical", "How do you estimate cloud server capacity: QPS, p99 latency, and Little's Law?"),
+    ("practical", "Explain SLIs, SLOs, SLAs, and error budgets cleanly for engineering teams."),
+    ("practical", "Write a Python context manager / mock patch unit test for an external API client."),
+    ("practical", "Compare immutable audit logs vs update-in-place database tables for compliance."),
+    ("practical", "Explain how checksums (CRC32, SHA-256) detect corruption vs verify authenticity."),
+    ("practical", "Give practical advice for refactoring a 1,000-line legacy function without breaking behavior."),
+    ("practical", "Explain pagination drift when items are inserted/deleted mid-scroll and how keyset fixes it."),
+    ("practical", "Write a Python script using multiprocessing.Pool safely with if __name__ == '__main__'."),
+    ("practical", "Compare YAML vs TOML vs JSON for application configuration files."),
+    ("practical", "Explain technical debt: deliberate vs accidental, and how to pay it down incrementally."),
+    ("practical", "How do you choose between SQLite, PostgreSQL, DuckDB, and Redis for a new project?"),
+    ("practical", "Explain graceful degradation and fallback responses when a downstream microservice fails."),
+    ("practical", "Write a Python diff/comparison helper highlighting changed keys between two nested dicts."),
+    ("practical", "Explain p50, p95, and p99 tail latency and why averages hide slow outliers."),
+    ("practical", "Compare TDD (Test-Driven Development) vs write-tests-after pragmatically."),
+    ("practical", "How do you diagnose sudden high CPU usage in a production Python web worker?"),
+    ("practical", "Explain tokenization vs character-level splitting and why subwords handle rare words."),
+    ("practical", "Write a clean Markdown table generator function in Python with dynamic column widths."),
+    ("practical", "Compare local SSD NVMe sequential throughput vs random 4K IOPS for swap files."),
+    ("practical", "Explain rubber-duck debugging, binary search narrowing, and minimal reproducible examples."),
+    ("practical", "How do you write concise, high-signal pull request descriptions and code review comments?"),
+    ("practical", "Summarize key security habits: least privilege, input validation, and secret rotation."),
 ]
+
+# Backward-compatible slice alias for the original 100 prompts
+QUESTIONS_100 = QUESTIONS_BANK[:100]
+
+# Extend bank to 1,300 total unique questions (indices 300..1299)
+from core.question_bank import get_extra_1000_questions
+from core.question_bank_extra import get_extra_700_questions
+
+_existing_q = {q for _, q in QUESTIONS_BANK}
+for _cat, _q in get_extra_1000_questions():
+    if _q not in _existing_q:
+        _existing_q.add(_q)
+        QUESTIONS_BANK.append((_cat, _q))
+QUESTIONS_BANK = QUESTIONS_BANK[:1300]
+
+# Further extend bank by 700 unique questions to 2,000 total (indices 1300..1999)
+_existing_1300 = {q for _, q in QUESTIONS_BANK}
+for _cat, _q in get_extra_700_questions(exclude_prompts=_existing_1300):
+    if _q not in _existing_1300:
+        _existing_1300.add(_q)
+        QUESTIONS_BANK.append((_cat, _q))
+QUESTIONS_BANK = QUESTIONS_BANK[:2000]
 
 
 def print_status(usage_engine: UsageTierEngine, tokenizer) -> None:
@@ -154,12 +405,22 @@ def print_status(usage_engine: UsageTierEngine, tokenizer) -> None:
     print("  14B EMPIRICAL VOCABULARY PROFILE STATUS")
     print("=" * 84)
     print(f"• Profile File:          {LEARNED_14B_FILE}")
-    print(f"• Completed Questions:   {len(completed)} / {len(QUESTIONS_100)}")
+    print(f"• Completed Questions:   {len(completed)} / {len(QUESTIONS_BANK)}")
     print(f"• Total Tokens Observed: {total_obs:,}")
     print(f"• Unique 14B Tokens:     {len(counts):,}")
     print(f"• Tier 1 Promoted Size:  {len(usage_engine.t1_core):,} tokens")
 
     if per_q:
+        cat_stats: Dict[str, List[float]] = {}
+        for item in per_q:
+            cat = str(item.get("category", "unknown"))
+            cat_stats.setdefault(cat, []).append(float(item.get("prior_coverage_pct", 0.0)))
+        if cat_stats:
+            print("\nCoverage by Domain (Avg Prior-Learned %):")
+            for cat, vals in cat_stats.items():
+                avg_cov = sum(vals) / max(len(vals), 1)
+                print(f"  {cat:<12}: {len(vals):>3} Qs | avg prior-coverage={avg_cov:5.1f}% | latest={vals[-1]:5.1f}%")
+
         recent = per_q[-5:]
         print("\nRecent Question Checkpoints:")
         for item in recent:
@@ -236,15 +497,17 @@ def run_myai_question(
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="100-Question 14B Empirical Vocabulary Profiler")
+    parser = argparse.ArgumentParser(description="2000-Question 14B Empirical Vocabulary Profiler")
     parser.add_argument("--backend", choices=["auto", "speculative", "myai"], default="auto",
                         help="Inference backend ('auto' prefers fast C++ speculative llama-server).")
     parser.add_argument("--myai", type=str, default="model_14b_optimized.myai",
                         help="Path to unified .myai model when using 'myai' backend.")
-    parser.add_argument("--limit", type=int, default=100,
-                        help="Max uncompleted questions to run in this session (default: 100).")
+    parser.add_argument("--limit", type=int, default=0,
+                        help="Max uncompleted questions to run in this session (0 = all remaining up to 2000).")
     parser.add_argument("--max-tokens", type=int, default=120,
                         help="Tokens per question (default: 120).")
+    parser.add_argument("--ctx-size", type=int, default=None,
+                        help="Context window size (default: auto max(512, max_tokens + 128)).")
     parser.add_argument("--threads", type=int, default=None,
                         help="CPU threads (default: all physical cores).")
     parser.add_argument("--reset", action="store_true",
@@ -254,6 +517,7 @@ def main() -> int:
     args = parser.parse_args()
 
     active_cores = args.threads if args.threads else enable_all_cpu_cores()
+    ctx_size = args.ctx_size if args.ctx_size else max(512, min(4096, args.max_tokens + 128))
     tokenizer = get_tokenizer()
     usage_engine = UsageTierEngine.get_instance()
 
@@ -269,18 +533,18 @@ def main() -> int:
 
     meta = usage_engine.load_learned_14b_common()
     completed_set = set(meta.get("completed_indices", []))
-    pending = [(idx, cat, q) for idx, (cat, q) in enumerate(QUESTIONS_100) if idx not in completed_set]
+    pending = [(idx, cat, q) for idx, (cat, q) in enumerate(QUESTIONS_BANK) if idx not in completed_set]
 
     if not pending:
-        print("[+] All 100 questions are already completed!")
+        print(f"[+] All {len(QUESTIONS_BANK)} questions are already completed!")
         print_status(usage_engine, tokenizer)
         return 0
 
-    batch = pending[: max(args.limit, 1)]
+    batch = pending if args.limit <= 0 else pending[: args.limit]
     print("=" * 84)
     print(f"  14B VOCABULARY PROFILER: Running {len(batch)} / {len(pending)} remaining questions")
-    print(f"  Completed so far: {len(completed_set)} / {len(QUESTIONS_100)} | Threads: {active_cores} | Max tokens/Q: {args.max_tokens}")
-    print("=" * 84)
+    print(f"  Completed so far: {len(completed_set)} / {len(QUESTIONS_BANK)} | Threads: {active_cores} | Max tokens/Q: {args.max_tokens} | Ctx: {ctx_size}")
+    print("=" * 84, flush=True)
 
     backend_mode = args.backend
     started_server = False
@@ -299,15 +563,16 @@ def main() -> int:
         port = INDEPENDENT_PORT
         if is_backend_healthy(port):
             backend_mode = "speculative"
-            print(f"[*] Reusing healthy Speculative C++ engine on port {port}.")
+            print(f"[*] Reusing healthy Speculative C++ engine on port {port}.", flush=True)
         else:
-            print(f"[*] Starting Speculative C++ engine ({HF_14B_Q2_MODEL} + qwen2.5-coder:0.5b)...")
+            print(f"[*] Starting Speculative C++ engine ({HF_14B_Q2_MODEL} + qwen2.5-coder:0.5b)...", flush=True)
             url = start_independent_runner(
                 HF_14B_Q2_MODEL,
                 port=port,
-                ctx_size=512,
+                ctx_size=ctx_size,
                 threads=active_cores,
                 draft_model="qwen2.5-coder:0.5b",
+                wait_ready_sec=180.0,
             )
             if url:
                 backend_mode = "speculative"
@@ -322,15 +587,40 @@ def main() -> int:
     if backend_mode == "myai":
         from core.unified_model import UnifiedForwardEngine
 
-        engine = UnifiedForwardEngine(args.myai, max_context=512, threads=active_cores)
+        engine = UnifiedForwardEngine(args.myai, max_context=ctx_size, threads=active_cores)
 
     try:
+        session_start = time.perf_counter()
         for step_num, (q_idx, category, question) in enumerate(batch, 1):
             prior_vocab = set(usage_engine.learned_14b_set)
             if backend_mode == "speculative":
-                gen_ids, elapsed, tok_s = run_speculative_question(
-                    question, args.max_tokens, port, tokenizer
-                )
+                try:
+                    gen_ids, elapsed, tok_s = run_speculative_question(
+                        question, args.max_tokens, port, tokenizer
+                    )
+                except Exception as exc:
+                    print(f"[!] Transient speculative error on Q{q_idx + 1}: {exc}; recovering server...", flush=True)
+                    from core.native_backend import (
+                        is_backend_healthy,
+                        start_independent_runner,
+                        stop_independent_runner,
+                    )
+                    from core.generator import HF_14B_Q2_MODEL
+                    stop_independent_runner()
+                    if not is_backend_healthy(port):
+                        url = start_independent_runner(
+                            HF_14B_Q2_MODEL,
+                            port=port,
+                            ctx_size=ctx_size,
+                            threads=active_cores,
+                            draft_model="qwen2.5-coder:0.5b",
+                            wait_ready_sec=180.0,
+                        )
+                        if url:
+                            started_server = True
+                    gen_ids, elapsed, tok_s = run_speculative_question(
+                        question, args.max_tokens, port, tokenizer
+                    )
             else:
                 gen_ids, elapsed, tok_s = run_myai_question(
                     engine, question, args.max_tokens, tokenizer
@@ -355,13 +645,22 @@ def main() -> int:
                 "tok_per_sec": round(tok_s, 2),
             }
             updated = usage_engine.record_14b_tokens(gen_ids, question_meta=q_meta)
+            append_corpus_record(q_idx, category, question, gen_ids)
             new_toks = updated.get("newly_discovered", new_toks)
             cum_unique = updated.get("unique_token_count", cum_unique_est)
+
+            avg_sec_per_q = (time.perf_counter() - session_start) / step_num
+            rem_sec = avg_sec_per_q * (len(batch) - step_num)
+            eta_h = int(rem_sec // 3600)
+            eta_m = int((rem_sec % 3600) // 60)
+            eta_str = f"{eta_h}h{eta_m:02d}m" if eta_h > 0 else f"{eta_m}m{int(rem_sec % 60):02d}s"
+
             print(
-                f"[{step_num:>2}/{len(batch)} | Q{q_idx + 1:>3} | {category:<10}] "
-                f"tokens={total_gen:>3} | prior-14B-cov={coverage_pct:5.1f}% | "
-                f"+{new_toks:>3} new -> unique={cum_unique:>5} | "
-                f"{elapsed:5.1f}s ({tok_s:4.2f} tok/s)"
+                f"[{step_num:>4}/{len(batch)} | Q{q_idx + 1:>4} | {category:<12}] "
+                f"tokens={total_gen:>3} | prior-cov={coverage_pct:5.1f}% | "
+                f"+{new_toks:>3} new -> uniq={cum_unique:>5} | "
+                f"{elapsed:5.1f}s ({tok_s:4.2f} tok/s) | ETA {eta_str}",
+                flush=True,
             )
     finally:
         if started_server:

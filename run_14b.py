@@ -410,6 +410,11 @@ def execute_unified_14b(
     if hasattr(engine, "last_branch_attempts") and engine.last_branch_attempts > 0:
         b_pct = (engine.last_branch_hits / max(engine.last_branch_attempts, 1)) * 100.0
         stopwatch.add_metric("Always-Batched Multi-Branch", f"{engine.last_branch_hits}/{engine.last_branch_attempts} sweeps hit ({b_pct:.1f}% zero-extra-sweep bonus)")
+    if getattr(engine, "eagle_head", None) is not None:
+        e_att = getattr(engine, "last_eagle_draft_attempts", 0)
+        e_hit = getattr(engine, "last_eagle_draft_matches", 0)
+        e_pct = (e_hit / max(e_att, 1)) * 100.0 if e_att > 0 else 0.0
+        stopwatch.add_metric("EAGLE-14B Hidden Head", f"{e_hit}/{e_att} matched ({e_pct:.1f}% accuracy)")
     t1_hits = getattr(engine, "last_top_layer_hits", 0)
     t2_hits = getattr(engine, "last_layer_05b_hits", 0)
     t3_hits = getattr(engine, "last_learned_layer_hits", 0)
@@ -437,6 +442,7 @@ def execute_unified_14b(
         matches = 0
         mismatches = 0
         pld_matches = 0
+        eagle_matches = 0
         pool_matches = 0
         for r in records:
             step = r["step"]
@@ -449,6 +455,8 @@ def execute_unified_14b(
                 matches += 1
                 if "PLD" in source:
                     pld_matches += 1
+                elif "EAGLE" in source:
+                    eagle_matches += 1
                 elif "Pool" in source or "Transition" in source:
                     pool_matches += 1
                 status_str = f"{Color.GREEN}{Color.BOLD}✅ MATCH{Color.RESET} ({source})"
@@ -466,6 +474,8 @@ def execute_unified_14b(
         print(f"• Hybrid Matches (Accepted):  {Color.GREEN}{Color.BOLD}{matches} ({match_pct:.1f}%){Color.RESET}")
         if pld_matches > 0:
             print(f"  └─ Tier 1 PLD (Context N-Gram): {Color.GREEN}{pld_matches}{Color.RESET}")
+        if eagle_matches > 0:
+            print(f"  └─ EAGLE-14B Hidden Predictor:  {Color.GREEN}{eagle_matches}{Color.RESET}")
         if pool_matches > 0:
             print(f"  └─ Tier 2 14B Forward Transition: {Color.CYAN}{pool_matches}{Color.RESET}")
         print(f"• Hybrid Mismatches (Rejected): {Color.RED}{Color.BOLD}{mismatches} ({100.0 - match_pct:.1f}%){Color.RESET}")

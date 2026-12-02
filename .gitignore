@@ -26,6 +26,8 @@ __pycache__/
 *.pt
 *.pth
 data/layers/
+data/datasets/
+databricks-dolly-15k/
 .kv_prefix_cache/
 
 # Runtime telemetry logs

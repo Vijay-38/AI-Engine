@@ -161,6 +161,7 @@ def start_independent_runner(
             time.sleep(0.5)
 
         sys.stderr.write(f"[Engine] Native C++ server timed out after {wait_ready_sec}s.\n")
+        stop_independent_runner()
         return None
     except Exception as e:
         sys.stderr.write(f"[Engine] Failed to launch independent C++ backend: {e}\n")

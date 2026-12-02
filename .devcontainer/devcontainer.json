@@ -1,0 +1,16 @@
+{
+  "name": "MyAi Engine (14B + EAGLE-14B)",
+  "image": "mcr.microsoft.com/devcontainers/python:3.11-bookworm",
+  "features": {
+    "ghcr.io/devcontainers/features/common-utils:2": {}
+  },
+  "postCreateCommand": "sudo apt-get update && sudo apt-get install -y g++ cmake build-essential curl && pip install --no-cache-dir -r requirements.txt && python compile.py",
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "ms-python.python",
+        "ms-toolsai.jupyter"
+      ]
+    }
+  }
+}
