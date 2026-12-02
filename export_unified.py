@@ -262,8 +262,8 @@ def main():
     parser = argparse.ArgumentParser(description="Export single unified .myai model file with BitNet & Compact Vocab")
     parser.add_argument("--source", type=str, default=None, help="Path to source GGUF or model tag")
     parser.add_argument("--output", type=str, default="model_14b_optimized.myai", help="Output .myai file path")
-    parser.add_argument("--mode", type=str, choices=["native", "base3", "2bit"], default="native", 
-                        help="Compression mode: 'native' (preserves calibrated Q2_K/Q4_K weights for 100% coherence in single container, recommended) or 'base3' (experimental ternary)")
+    parser.add_argument("--mode", type=str, choices=["native", "base3", "2bit"], default="native",
+                        help="Compression mode: 'native' (preserves calibrated Q2_K/Q4_K weights for 100%% coherence in single container, recommended) or 'base3' (experimental ternary)")
     parser.add_argument("--vocab", type=str, default="model_vocabulary.json", help="Path to model_vocabulary.json")
     args = parser.parse_args()
 
