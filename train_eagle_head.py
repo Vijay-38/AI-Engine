@@ -512,8 +512,8 @@ def evaluate_eagle(model: EagleMultiTokenHead, h_val: torch.Tensor, w_val: torch
     # True autoregressive greedy consecutive acceptance (prefix match across H=4)
     state = model.init_state(hb)
     curr_in = w_val[:, 0]
-    still_matching = torch.ones(hb.size(0), dtype=torch.bool)
-    accepted_sum = torch.zeros(hb.size(0), dtype=torch.float32)
+    still_matching = torch.ones(hb.size(0), dtype=torch.bool, device=hb.device)
+    accepted_sum = torch.zeros(hb.size(0), dtype=torch.float32, device=hb.device)
     horizon = w_val.size(1) - 1
     for k in range(horizon):
         state, step_logits = model.step(state, curr_in)
