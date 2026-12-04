@@ -71,7 +71,16 @@ def _resolve_dirs(shards_dir: Optional[str], pruned_init_dir: Optional[str], out
     base_work = "/kaggle/working" if os.path.isdir("/kaggle/working") else os.path.join(os.path.dirname(__file__), "models")
     s_dir = os.path.abspath(shards_dir or os.path.join(base_tmp, "distill_shards"))
     p_dir = os.path.abspath(pruned_init_dir or os.path.join(base_tmp, "pruned_init_hf"))
-    o_dir = os.path.abspath(output_dir or os.path.join(base_work, "healed_student_hf"))
+    if output_dir:
+        o_dir = os.path.abspath(output_dir)
+    else:
+        default_work_out = os.path.join(base_work, "healed_student_hf")
+        # Avoid exceeding Kaggle's 19.5 GiB /kaggle/working ceiling when 14 GB pruned_init_hf lives there
+        if os.path.isdir("/kaggle/working") and shutil.disk_usage(base_work).free < 16 * (1024 ** 3):
+            o_dir = os.path.abspath("/tmp/healed_student_hf")
+            print(f"[Disk Guard] /kaggle/working has <16 GB free; writing FP16 merged HF -> {o_dir}", flush=True)
+        else:
+            o_dir = os.path.abspath(default_work_out)
     os.makedirs(s_dir, exist_ok=True)
     return s_dir, p_dir, o_dir
 
@@ -461,6 +470,13 @@ def _streaming_merge_lora_to_fp16(pruned_init_dir: str, lora_save_dir: str, norm
     print(f"[Merge] Streaming merge finished ({merged_loras} LoRA weights + {merged_norms} RMSNorms) -> {output_dir}", flush=True)
 
 
+def _resolve_lora_dir(output_dir: str) -> Tuple[str, str]:
+    base_work = "/kaggle/working" if os.path.isdir("/kaggle/working") else os.path.dirname(output_dir)
+    lora_save_dir = os.path.join(base_work, "_healed_lora_tmp")
+    norms_ckpt = os.path.join(lora_save_dir, "trained_norms.pt")
+    return lora_save_dir, norms_ckpt
+
+
 def heal_pruned_student(
     pruned_init_dir: str,
     shards_dir: str,
@@ -474,21 +490,27 @@ def heal_pruned_student(
     ce_weight: float = 0.20,
     hidden_weight: float = 0.10,
     dual_gpu: bool = False,
+    fresh_heal: bool = False,
 ) -> None:
     """
     Train 4-bit QLoRA adapters + unfrozen RMSNorms across 1 or 2 GPUs (parallel threads)
     using cached teacher shards in System RAM, then streaming-merge onto FP16 weights.
     """
-    from peft import LoraConfig, TaskType, get_peft_model
+    from peft import LoraConfig, PeftModel, TaskType, get_peft_model
     from transformers import AutoModelForCausalLM, BitsAndBytesConfig
 
     shard_files = _list_distill_shards(shards_dir)
     if not shard_files:
         raise RuntimeError(f"No teacher distillation shards found in {shards_dir}.")
 
-    lora_save_dir = os.path.join(os.path.dirname(output_dir), "_healed_lora_tmp")
-    norms_ckpt = os.path.join(lora_save_dir, "trained_norms.pt")
+    lora_save_dir, norms_ckpt = _resolve_lora_dir(output_dir)
     os.makedirs(lora_save_dir, exist_ok=True)
+    has_saved_lora = (not fresh_heal) and os.path.isfile(os.path.join(lora_save_dir, "adapter_model.safetensors"))
+    saved_norms_sd = (
+        torch.load(norms_ckpt, map_location="cpu", weights_only=True)
+        if (has_saved_lora and os.path.isfile(norms_ckpt))
+        else None
+    )
 
     use_two_gpus = bool(dual_gpu and torch.cuda.is_available() and torch.cuda.device_count() >= 2)
     bnb_cfg = BitsAndBytesConfig(
@@ -517,17 +539,25 @@ def heal_pruned_student(
         base.config.use_cache = False
         base.enable_input_require_grads()
         base.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
-        m = get_peft_model(base, lora_cfg)
+        if has_saved_lora:
+            m = PeftModel.from_pretrained(base, lora_save_dir, is_trainable=True)
+        else:
+            m = get_peft_model(base, lora_cfg)
         n_names: List[str] = []
         for name, p in m.named_parameters():
             if "norm" in name.lower():
                 p.requires_grad_(True)
                 n_names.append(name)
+                if saved_norms_sd is not None and name in saved_norms_sd:
+                    with torch.no_grad():
+                        p.data.copy_(saved_norms_sd[name].to(device=p.device, dtype=torch.float32))
             if p.requires_grad:
                 p.data = p.data.float()
         gc.collect()
         return m, n_names
 
+    if has_saved_lora:
+        print(f"[Heal] Resuming saved LoRA + RMSNorms checkpoint from {lora_save_dir}!", flush=True)
     print(f"[Heal] Loading pruned student on GPU 0{' + GPU 1 (2xT4 Parallel)' if use_two_gpus else ''} ({len(shard_files)} shards)...", flush=True)
     model_0, norm_param_names = _load_trainable_replica(0)
     trainable_0 = [p for p in model_0.parameters() if p.requires_grad]
@@ -554,7 +584,7 @@ def heal_pruned_student(
 
     optimizer = torch.optim.AdamW(trainable_0, lr=lr, weight_decay=0.01)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=total_opt_steps, eta_min=lr * 0.1)
-    scaler = torch.cuda.amp.GradScaler()
+    scaler = torch.amp.GradScaler("cuda")
 
     dev0 = torch.device("cuda:0")
     dev1 = torch.device("cuda:1") if use_two_gpus else None
@@ -707,7 +737,13 @@ def export_pruned_myai(hf_dir: str, quant_type: str = "Q2_K", out_myai: Optional
 
     cfg = AutoConfig.from_pretrained(hf_dir, trust_remote_code=True)
     n_layers = int(cfg.num_hidden_layers)
-    base_tmp = "/kaggle/temp" if os.path.isdir("/kaggle/temp") else os.path.dirname(hf_dir)
+    if os.path.isdir("/kaggle/temp"):
+        base_tmp = "/kaggle/temp"
+    elif os.path.isdir("/kaggle/working"):
+        base_tmp = "/tmp/ai_engine_export"
+    else:
+        base_tmp = os.path.dirname(hf_dir)
+    os.makedirs(base_tmp, exist_ok=True)
     base_work = "/kaggle/working" if os.path.isdir("/kaggle/working") else os.path.dirname(hf_dir)
 
     if not out_myai:
@@ -761,7 +797,7 @@ def export_pruned_myai(hf_dir: str, quant_type: str = "Q2_K", out_myai: Optional
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Kaggle Pruned 14B KL-Distillation & .myai Builder")
-    parser.add_argument("--stage", choices=["all", "extract", "heal", "export"], default="all")
+    parser.add_argument("--stage", choices=["all", "extract", "heal", "merge", "export"], default="all")
     parser.add_argument("--teacher-model", type=str, default="Qwen/Qwen2.5-Coder-14B-Instruct")
     parser.add_argument("--target-layers", type=int, default=20, help="Kept layers (20=~2.66GB 7-8.5tok/s, 24=~3.07GB 6-7tok/s)")
     parser.add_argument("--dataset", choices=["dolly-15k", "codealpaca", "both"], default="both")
@@ -773,13 +809,14 @@ def main() -> int:
     parser.add_argument("--grad-accum", type=int, default=8)
     parser.add_argument("--lora-r", type=int, default=64)
     parser.add_argument("--lora-alpha", type=int, default=128)
+    parser.add_argument("--fresh-heal", action="store_true", help="Ignore existing LoRA checkpoint and start healing fresh")
     parser.add_argument("--quant", type=str, default="Q2_K", choices=["Q2_K", "Q3_K_S", "Q3_K_M", "Q4_K_S"])
     parser.add_argument("--build-myai", action="store_true", help="Convert healed model to GGUF + .myai at end")
     parser.add_argument("--out-myai", type=str, default=None)
     parser.add_argument("--shards-dir", type=str, default=None)
     parser.add_argument("--pruned-init-dir", type=str, default=None)
     parser.add_argument("--output-dir", type=str, default=None)
-    parser.add_argument("--dual-gpu", action="store_true", help="Use 2 GPUs in parallel during teacher extraction")
+    parser.add_argument("--dual-gpu", action="store_true", help="Use both GPUs in parallel during extraction & healing")
     parser.add_argument("--prompts-file", type=str, default=None, help=argparse.SUPPRESS)
     parser.add_argument("--worker-id", type=int, default=-1, help=argparse.SUPPRESS)
     parser.add_argument("--num-workers", type=int, default=1, help=argparse.SUPPRESS)
@@ -841,7 +878,16 @@ def main() -> int:
             lora_r=args.lora_r,
             lora_alpha=args.lora_alpha,
             dual_gpu=args.dual_gpu,
+            fresh_heal=args.fresh_heal,
         )
+
+    if args.stage == "merge" or (
+        args.stage == "export" and not os.path.isfile(os.path.join(output_dir, "config.json"))
+    ):
+        lora_save_dir, norms_ckpt = _resolve_lora_dir(output_dir)
+        if not os.path.isfile(os.path.join(lora_save_dir, "adapter_model.safetensors")):
+            raise RuntimeError(f"No trained LoRA checkpoint found in {lora_save_dir}.")
+        _streaming_merge_lora_to_fp16(pruned_init_dir, lora_save_dir, norms_ckpt, output_dir)
 
     if args.stage == "export" or (args.stage == "all" and args.build_myai):
         myai_out = export_pruned_myai(output_dir, quant_type=args.quant, out_myai=args.out_myai)
@@ -849,7 +895,7 @@ def main() -> int:
         print("[Next] Retrain EAGLE-V2.5 on the healed student:")
         print(
             f"  python kaggle_train_eagle.py --model-id {output_dir} --reset-corpus "
-            f"--states-dir /kaggle/temp/eagle_healed_shards --dual-gpu --num-prompts 3000 --epochs 30"
+            f"--states-dir /tmp/eagle_healed_shards --dual-gpu --num-prompts 3000 --epochs 30"
         )
 
     return 0
