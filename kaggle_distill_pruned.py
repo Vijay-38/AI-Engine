@@ -153,7 +153,7 @@ def build_pruned_student_hf(teacher_id: str, pruned_init_dir: str, target_layers
     out_shards_dir = pruned_init_dir
     cur_tensors: Dict[str, torch.Tensor] = {}
     cur_bytes = 0
-    max_shard_bytes = 3_800_000_000
+    max_shard_bytes = 1_500_000_000
     saved_shards: List[Dict[str, object]] = []
     shard_idx = 0
 
@@ -248,6 +248,9 @@ def extract_teacher_shards(
     if not prompts:
         return
     model, tok, _ = load_hf_14b_gpu(teacher_id, device_map=device_map)
+    if worker_id == 0:
+        with open(os.path.join(shards_dir, "_w0_ready.flag"), "w", encoding="utf-8") as rf:
+            rf.write("1")
     device = next(model.parameters()).device
     lm_dev = model.lm_head.weight.device
     tok.padding_side = "left"
@@ -340,6 +343,9 @@ def extract_teacher_shards(
 
 def _launch_dual_gpu_extract(args, pending: List[Tuple[int, str, str]], shards_dir: str) -> None:
     pending_file = os.path.join(shards_dir, "_pending_extract.json")
+    ready_flag = os.path.join(shards_dir, "_w0_ready.flag")
+    if os.path.isfile(ready_flag):
+        os.remove(ready_flag)
     with open(pending_file, "w", encoding="utf-8") as f:
         json.dump(pending, f)
 
@@ -355,6 +361,13 @@ def _launch_dual_gpu_extract(args, pending: List[Tuple[int, str, str]], shards_d
         pipe.close()
 
     for wid in range(n_workers):
+        if wid > 0:
+            # Stagger worker 1 until worker 0 finishes loading 14B weights so CPU staging RAM never doubles
+            t_wait = time.perf_counter()
+            while not os.path.isfile(ready_flag) and (time.perf_counter() - t_wait) < 180.0:
+                if procs and procs[0][1].poll() is not None:
+                    break
+                time.sleep(1.0)
         env = os.environ.copy()
         env["CUDA_VISIBLE_DEVICES"] = str(wid)
         env["PYTHONUNBUFFERED"] = "1"
@@ -383,10 +396,69 @@ def _launch_dual_gpu_extract(args, pending: List[Tuple[int, str, str]], shards_d
             failed = True
     for t in threads:
         t.join(timeout=5.0)
-    if os.path.isfile(pending_file):
-        os.remove(pending_file)
+    for tmpf in (pending_file, ready_flag):
+        if os.path.isfile(tmpf):
+            os.remove(tmpf)
     if failed:
         raise RuntimeError("Dual-GPU teacher extraction failed.")
+
+
+def _streaming_merge_lora_to_fp16(pruned_init_dir: str, lora_save_dir: str, norms_ckpt: str, output_dir: str) -> None:
+    """Merge trained LoRA weights & RMSNorms one safetensors shard at a time (< 2.5 GB peak CPU RAM)."""
+    from safetensors.torch import safe_open, save_file
+    from transformers import AutoConfig, AutoTokenizer
+
+    adapter_cfg_path = os.path.join(lora_save_dir, "adapter_config.json")
+    adapter_st_path = os.path.join(lora_save_dir, "adapter_model.safetensors")
+    with open(adapter_cfg_path, "r", encoding="utf-8") as f:
+        acfg = json.load(f)
+    scaling = float(acfg.get("lora_alpha", 128)) / float(max(1, acfg.get("r", 64)))
+
+    lora_pairs: Dict[str, Dict[str, torch.Tensor]] = {}
+    with safe_open(adapter_st_path, framework="pt", device="cpu") as f:
+        for k in f.keys():
+            if ".lora_A." in k:
+                base_k = k.replace("base_model.model.", "").split(".lora_A.")[0] + ".weight"
+                lora_pairs.setdefault(base_k, {})["A"] = f.get_tensor(k).float()
+            elif ".lora_B." in k:
+                base_k = k.replace("base_model.model.", "").split(".lora_B.")[0] + ".weight"
+                lora_pairs.setdefault(base_k, {})["B"] = f.get_tensor(k).float()
+
+    norm_sd: Dict[str, torch.Tensor] = {}
+    if os.path.isfile(norms_ckpt):
+        raw_norms = torch.load(norms_ckpt, map_location="cpu", weights_only=True)
+        for k, v in raw_norms.items():
+            norm_sd[k.replace("base_model.model.", "")] = v.to(torch.float16)
+
+    os.makedirs(output_dir, exist_ok=True)
+    for fn in ("config.json", "generation_config.json", "model.safetensors.index.json"):
+        src_p = os.path.join(pruned_init_dir, fn)
+        if os.path.isfile(src_p):
+            shutil.copy2(src_p, os.path.join(output_dir, fn))
+    AutoTokenizer.from_pretrained(pruned_init_dir, trust_remote_code=True).save_pretrained(output_dir)
+
+    shard_paths = sorted(glob.glob(os.path.join(pruned_init_dir, "*.safetensors")))
+    merged_norms = 0
+    merged_loras = 0
+    for sp in shard_paths:
+        out_tensors: Dict[str, torch.Tensor] = {}
+        with safe_open(sp, framework="pt", device="cpu") as f:
+            for k in f.keys():
+                w = f.get_tensor(k)
+                if k in norm_sd:
+                    out_tensors[k] = norm_sd[k].to(w.dtype)
+                    merged_norms += 1
+                elif k in lora_pairs and "A" in lora_pairs[k] and "B" in lora_pairs[k]:
+                    delta = (lora_pairs[k]["B"] @ lora_pairs[k]["A"]) * scaling
+                    out_tensors[k] = (w.float() + delta).to(torch.float16)
+                    merged_loras += 1
+                else:
+                    out_tensors[k] = w.to(torch.float16)
+        save_file(out_tensors, os.path.join(output_dir, os.path.basename(sp)), metadata={"format": "pt"})
+        del out_tensors
+        gc.collect()
+
+    print(f"[Merge] Streaming merge finished ({merged_loras} LoRA weights + {merged_norms} RMSNorms) -> {output_dir}", flush=True)
 
 
 def heal_pruned_student(
@@ -401,13 +473,14 @@ def heal_pruned_student(
     kl_weight: float = 0.70,
     ce_weight: float = 0.20,
     hidden_weight: float = 0.10,
+    dual_gpu: bool = False,
 ) -> None:
     """
-    Train 4-bit QLoRA adapters + unfrozen RMSNorms on the pruned student against
-    cached teacher Top-32 logits and hidden states, then merge into clean FP16 HF weights.
+    Train 4-bit QLoRA adapters + unfrozen RMSNorms across 1 or 2 GPUs (parallel threads)
+    using cached teacher shards in System RAM, then streaming-merge onto FP16 weights.
     """
-    from peft import LoraConfig, PeftModel, TaskType, get_peft_model
-    from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
+    from peft import LoraConfig, TaskType, get_peft_model
+    from transformers import AutoModelForCausalLM, BitsAndBytesConfig
 
     shard_files = _list_distill_shards(shards_dir)
     if not shard_files:
@@ -417,23 +490,13 @@ def heal_pruned_student(
     norms_ckpt = os.path.join(lora_save_dir, "trained_norms.pt")
     os.makedirs(lora_save_dir, exist_ok=True)
 
-    print(f"[Heal] Loading pruned student in 4-bit NF4 from {pruned_init_dir} ({len(shard_files)} shards)...", flush=True)
+    use_two_gpus = bool(dual_gpu and torch.cuda.is_available() and torch.cuda.device_count() >= 2)
     bnb_cfg = BitsAndBytesConfig(
         load_in_4bit=True,
         bnb_4bit_quant_type="nf4",
         bnb_4bit_compute_dtype=torch.float16,
         bnb_4bit_use_double_quant=True,
     )
-    model = AutoModelForCausalLM.from_pretrained(
-        pruned_init_dir,
-        quantization_config=bnb_cfg,
-        device_map={"": 0},
-        trust_remote_code=True,
-    )
-    model.config.use_cache = False
-    model.enable_input_require_grads()
-    model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
-
     lora_cfg = LoraConfig(
         r=lora_r,
         lora_alpha=lora_alpha,
@@ -442,93 +505,158 @@ def heal_pruned_student(
         task_type=TaskType.CAUSAL_LM,
         target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
     )
-    model = get_peft_model(model, lora_cfg)
 
-    # Unfreeze RMSNorm parameters in float32 alongside float32 LoRA parameters
-    norm_param_names: List[str] = []
-    for name, p in model.named_parameters():
-        if "norm" in name.lower():
-            p.requires_grad_(True)
-            norm_param_names.append(name)
-        if p.requires_grad:
-            p.data = p.data.float()
+    def _load_trainable_replica(gpu_idx: int):
+        base = AutoModelForCausalLM.from_pretrained(
+            pruned_init_dir,
+            quantization_config=bnb_cfg,
+            device_map={"": gpu_idx},
+            low_cpu_mem_usage=True,
+            trust_remote_code=True,
+        )
+        base.config.use_cache = False
+        base.enable_input_require_grads()
+        base.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+        m = get_peft_model(base, lora_cfg)
+        n_names: List[str] = []
+        for name, p in m.named_parameters():
+            if "norm" in name.lower():
+                p.requires_grad_(True)
+                n_names.append(name)
+            if p.requires_grad:
+                p.data = p.data.float()
+        gc.collect()
+        return m, n_names
 
-    trainable_params = [p for p in model.parameters() if p.requires_grad]
-    n_train = sum(p.numel() for p in trainable_params)
-    print(f"[Heal] Trainable parameters: {n_train:,} (LoRA r={lora_r} + {len(norm_param_names)} RMSNorm tensors)", flush=True)
+    print(f"[Heal] Loading pruned student on GPU 0{' + GPU 1 (2xT4 Parallel)' if use_two_gpus else ''} ({len(shard_files)} shards)...", flush=True)
+    model_0, norm_param_names = _load_trainable_replica(0)
+    trainable_0 = [p for p in model_0.parameters() if p.requires_grad]
 
-    # Count total steps across shards
+    model_1 = None
+    trainable_1: List[torch.nn.Parameter] = []
+    if use_two_gpus:
+        model_1, _ = _load_trainable_replica(1)
+        trainable_1 = [p for p in model_1.parameters() if p.requires_grad]
+        with torch.no_grad():
+            for p0, p1 in zip(trainable_0, trainable_1):
+                p1.data.copy_(p0.data.to(torch.device("cuda:1")))
+
+    n_train = sum(p.numel() for p in trainable_0)
+    print(f"[Heal] Trainable parameters: {n_train:,} (LoRA r={lora_r} + {len(norm_param_names)} RMSNorms)", flush=True)
+
     total_seqs = 0
     for sp in shard_files:
         d = torch.load(sp, map_location="cpu", weights_only=False)
         total_seqs += len(d["records"])
-    steps_per_epoch = max(1, total_seqs // grad_accum)
+    eff_step_seqs = grad_accum * (2 if use_two_gpus else 1)
+    steps_per_epoch = max(1, total_seqs // eff_step_seqs)
     total_opt_steps = max(1, epochs * steps_per_epoch)
 
-    optimizer = torch.optim.AdamW(trainable_params, lr=lr, weight_decay=0.01)
+    optimizer = torch.optim.AdamW(trainable_0, lr=lr, weight_decay=0.01)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=total_opt_steps, eta_min=lr * 0.1)
     scaler = torch.cuda.amp.GradScaler()
 
-    device = torch.device("cuda:0")
+    dev0 = torch.device("cuda:0")
+    dev1 = torch.device("cuda:1") if use_two_gpus else None
     best_loss = float("inf")
 
+    def _backward_rec(m_gpu, t_dev: torch.device, r: Dict[str, object], scale_val: float, div_val: float, metrics_out: List[Tuple[float, float, float]]) -> None:
+        full_ids = r["input_ids"].long().unsqueeze(0).to(t_dev, non_blocking=True)
+        p_len = int(r["resp_start"])
+        topk_ids = r["topk_ids"].long().to(t_dev, non_blocking=True)
+        topk_probs = r["topk_probs"].float().to(t_dev, non_blocking=True)
+        h_teacher = r["h_teacher"].float().to(t_dev, non_blocking=True)
+        target_ids = full_ids[0, p_len:]
+        if target_ids.size(0) < 4:
+            return
+
+        with torch.amp.autocast("cuda", dtype=torch.float16):
+            out = m_gpu(input_ids=full_ids, output_hidden_states=True, use_cache=False)
+
+        logits_r = out.logits[0, p_len - 1 : -1, :].float()
+        h_s = out.hidden_states[-1][0, p_len - 1 : -1, :].float()
+
+        log_p = F.log_softmax(logits_r, dim=-1)
+        student_topk_logp = log_p.gather(dim=-1, index=topk_ids)
+        p_t = topk_probs / topk_probs.sum(dim=-1, keepdim=True).clamp(min=1e-8)
+        kl_loss = (p_t * (torch.log(p_t.clamp(min=1e-8)) - student_topk_logp)).sum(dim=-1).mean()
+        ce_loss = F.nll_loss(log_p, target_ids)
+        cos_loss = (1.0 - F.cosine_similarity(h_s, h_teacher, dim=-1)).mean()
+
+        total_l = kl_weight * kl_loss + ce_weight * ce_loss + hidden_weight * cos_loss
+        ((total_l / div_val) * scale_val).backward()
+        metrics_out.append((float(kl_loss.item()), float(ce_loss.item()), float(cos_loss.item())))
+
     for ep in range(1, epochs + 1):
-        model.train()
+        model_0.train()
+        if model_1 is not None:
+            model_1.train()
         shuffled = list(shard_files)
         random.shuffle(shuffled)
-        ep_kl = 0.0
-        ep_ce = 0.0
-        ep_cos = 0.0
+        ep_kl = ep_ce = ep_cos = 0.0
         ep_n = 0
         micro = 0
         optimizer.zero_grad(set_to_none=True)
+        if model_1 is not None:
+            model_1.zero_grad(set_to_none=True)
         t_ep = time.perf_counter()
 
         for s_idx, sp in enumerate(shuffled):
             payload = torch.load(sp, map_location="cpu", weights_only=False)
-            recs = list(payload["records"])
+            recs = [r for r in payload["records"] if int(r["input_ids"].size(0)) - int(r["resp_start"]) >= 4]
             random.shuffle(recs)
 
-            for r in recs:
-                full_ids = r["input_ids"].long().unsqueeze(0).to(device)
-                p_len = int(r["resp_start"])
-                topk_ids = r["topk_ids"].long().to(device)
-                topk_probs = r["topk_probs"].float().to(device)
-                h_teacher = r["h_teacher"].float().to(device)
-                target_ids = full_ids[0, p_len:]
-                R = target_ids.size(0)
-                if R < 4:
-                    continue
-
-                with torch.amp.autocast("cuda", dtype=torch.float16):
-                    out = model(input_ids=full_ids, output_hidden_states=True, use_cache=False)
-
-                logits_r = out.logits[0, p_len - 1 : -1, :].float()
-                h_s = out.hidden_states[-1][0, p_len - 1 : -1, :].float()
-
-                log_p = F.log_softmax(logits_r, dim=-1)
-                student_topk_logp = log_p.gather(dim=-1, index=topk_ids)
-                p_t = topk_probs / topk_probs.sum(dim=-1, keepdim=True).clamp(min=1e-8)
-                kl_loss = (p_t * (torch.log(p_t.clamp(min=1e-8)) - student_topk_logp)).sum(dim=-1).mean()
-                ce_loss = F.nll_loss(log_p, target_ids)
-                cos_loss = (1.0 - F.cosine_similarity(h_s, h_teacher, dim=-1)).mean()
-
-                loss = (kl_weight * kl_loss + ce_weight * ce_loss + hidden_weight * cos_loss) / grad_accum
-                scaler.scale(loss).backward()
-
-                ep_kl += float(kl_loss.item())
-                ep_ce += float(ce_loss.item())
-                ep_cos += float(cos_loss.item())
-                ep_n += 1
-                micro += 1
-
-                if micro % grad_accum == 0:
-                    scaler.unscale_(optimizer)
-                    torch.nn.utils.clip_grad_norm_(trainable_params, 1.0)
-                    scaler.step(optimizer)
-                    scaler.update()
-                    scheduler.step()
-                    optimizer.zero_grad(set_to_none=True)
+            if model_1 is not None and dev1 is not None:
+                for i in range(0, len(recs), 2):
+                    scale_v = float(scaler.get_scale())
+                    if i + 1 < len(recs):
+                        m0_l: List[Tuple[float, float, float]] = []
+                        m1_l: List[Tuple[float, float, float]] = []
+                        t0 = threading.Thread(target=_backward_rec, args=(model_0, dev0, recs[i], scale_v, float(grad_accum * 2), m0_l))
+                        t1 = threading.Thread(target=_backward_rec, args=(model_1, dev1, recs[i + 1], scale_v, float(grad_accum * 2), m1_l))
+                        t0.start()
+                        t1.start()
+                        t0.join()
+                        t1.join()
+                        for kl_v, ce_v, co_v in m0_l + m1_l:
+                            ep_kl += kl_v; ep_ce += ce_v; ep_cos += co_v; ep_n += 1
+                    else:
+                        m0_l = []
+                        _backward_rec(model_0, dev0, recs[i], scale_v, float(grad_accum), m0_l)
+                        for kl_v, ce_v, co_v in m0_l:
+                            ep_kl += kl_v; ep_ce += ce_v; ep_cos += co_v; ep_n += 1
+                    micro += 1
+                    if micro % grad_accum == 0:
+                        with torch.no_grad():
+                            for p0, p1 in zip(trainable_0, trainable_1):
+                                if p1.grad is not None:
+                                    g1 = p1.grad.to(dev0)
+                                    p0.grad = g1 if p0.grad is None else p0.grad.add_(g1)
+                                    p1.grad = None
+                        scaler.unscale_(optimizer)
+                        torch.nn.utils.clip_grad_norm_(trainable_0, 1.0)
+                        scaler.step(optimizer)
+                        scaler.update()
+                        scheduler.step()
+                        optimizer.zero_grad(set_to_none=True)
+                        with torch.no_grad():
+                            for p0, p1 in zip(trainable_0, trainable_1):
+                                p1.data.copy_(p0.data.to(dev1, non_blocking=True))
+                        torch.cuda.synchronize(dev1)
+            else:
+                for r in recs:
+                    m0_l = []
+                    _backward_rec(model_0, dev0, r, float(scaler.get_scale()), float(grad_accum), m0_l)
+                    for kl_v, ce_v, co_v in m0_l:
+                        ep_kl += kl_v; ep_ce += ce_v; ep_cos += co_v; ep_n += 1
+                    micro += 1
+                    if micro % grad_accum == 0:
+                        scaler.unscale_(optimizer)
+                        torch.nn.utils.clip_grad_norm_(trainable_0, 1.0)
+                        scaler.step(optimizer)
+                        scaler.update()
+                        scheduler.step()
+                        optimizer.zero_grad(set_to_none=True)
 
             if (s_idx + 1) % 10 == 0 or (s_idx + 1) == len(shuffled):
                 print(
@@ -539,50 +667,38 @@ def heal_pruned_student(
                 )
 
         if micro % grad_accum != 0:
+            if model_1 is not None and dev1 is not None:
+                with torch.no_grad():
+                    for p0, p1 in zip(trainable_0, trainable_1):
+                        if p1.grad is not None:
+                            g1 = p1.grad.to(dev0)
+                            p0.grad = g1 if p0.grad is None else p0.grad.add_(g1)
+                            p1.grad = None
             scaler.unscale_(optimizer)
-            torch.nn.utils.clip_grad_norm_(trainable_params, 1.0)
+            torch.nn.utils.clip_grad_norm_(trainable_0, 1.0)
             scaler.step(optimizer)
             scaler.update()
             scheduler.step()
             optimizer.zero_grad(set_to_none=True)
+            if model_1 is not None and dev1 is not None:
+                with torch.no_grad():
+                    for p0, p1 in zip(trainable_0, trainable_1):
+                        p1.data.copy_(p0.data.to(dev1, non_blocking=True))
+                torch.cuda.synchronize(dev1)
 
         avg_loss = (kl_weight * ep_kl + ce_weight * ep_ce + hidden_weight * ep_cos) / max(ep_n, 1)
         if avg_loss < best_loss:
             best_loss = avg_loss
-            model.save_pretrained(lora_save_dir)
-            norm_state = {n: p.detach().half().cpu() for n, p in model.named_parameters() if n in norm_param_names}
+            model_0.save_pretrained(lora_save_dir)
+            norm_state = {n: p.detach().half().cpu() for n, p in model_0.named_parameters() if n in norm_param_names}
             torch.save(norm_state, norms_ckpt)
             print(f"[Heal] Saved checkpoint -> {lora_save_dir} (avg_loss={avg_loss:.4f})", flush=True)
 
-    # Free GPU before lossless CPU FP16 LoRA merge
-    del model, optimizer, scheduler, scaler
+    del model_0, model_1, optimizer, scheduler, scaler
     gc.collect()
     torch.cuda.empty_cache()
 
-    print(f"[Merge] Losslessly merging LoRA + trained RMSNorms onto FP16 base on CPU -> {output_dir}...", flush=True)
-    base_fp16 = AutoModelForCausalLM.from_pretrained(pruned_init_dir, torch_dtype=torch.float16, device_map="cpu", trust_remote_code=True)
-    merged = PeftModel.from_pretrained(base_fp16, lora_save_dir, torch_dtype=torch.float16)
-    merged = merged.merge_and_unload()
-
-    if os.path.isfile(norms_ckpt):
-        norm_sd = torch.load(norms_ckpt, map_location="cpu", weights_only=True)
-        model_sd = merged.state_dict()
-        restored = 0
-        for peft_key, val in norm_sd.items():
-            clean_key = peft_key.replace("base_model.model.", "")
-            if clean_key in model_sd:
-                model_sd[clean_key].copy_(val.to(model_sd[clean_key].dtype))
-                restored += 1
-        print(f"[Merge] Restored {restored} trained RMSNorm tensors cleanly.", flush=True)
-
-    os.makedirs(output_dir, exist_ok=True)
-    merged.save_pretrained(output_dir, safe_serialization=True, max_shard_size="4GB")
-    tok = AutoTokenizer.from_pretrained(pruned_init_dir, trust_remote_code=True)
-    tok.save_pretrained(output_dir)
-
-    del merged, base_fp16
-    gc.collect()
-    print(f"[Merge] Healed FP16 HuggingFace model saved -> {output_dir}", flush=True)
+    _streaming_merge_lora_to_fp16(pruned_init_dir, lora_save_dir, norms_ckpt, output_dir)
 
 
 def export_pruned_myai(hf_dir: str, quant_type: str = "Q2_K", out_myai: Optional[str] = None) -> str:
@@ -724,6 +840,7 @@ def main() -> int:
             grad_accum=args.grad_accum,
             lora_r=args.lora_r,
             lora_alpha=args.lora_alpha,
+            dual_gpu=args.dual_gpu,
         )
 
     if args.stage == "export" or (args.stage == "all" and args.build_myai):

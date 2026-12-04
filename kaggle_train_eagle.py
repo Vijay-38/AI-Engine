@@ -141,6 +141,7 @@ def load_hf_14b_gpu(model_id: str = "Qwen/Qwen2.5-Coder-14B-Instruct", device_ma
             model_id,
             quantization_config=bnb_cfg,
             device_map=device_map,
+            low_cpu_mem_usage=True,
             trust_remote_code=True,
         )
         use_4bit = True
@@ -151,6 +152,7 @@ def load_hf_14b_gpu(model_id: str = "Qwen/Qwen2.5-Coder-14B-Instruct", device_ma
             model_id,
             torch_dtype=torch.float16,
             device_map=device_map,
+            low_cpu_mem_usage=True,
             trust_remote_code=True,
         )
 
@@ -402,6 +404,9 @@ def collect_and_extract_gpu(
     seen_vocab_set: Set[int] = set(usage_engine.learned_14b_counts.keys()) if usage_engine else set()
 
     device = next(model.parameters()).device
+    if worker_id == 0:
+        with open(os.path.join(shards_dir, "_w0_ready.flag"), "w", encoding="utf-8") as rf:
+            rf.write("1")
     tokenizer.padding_side = "left"
     eos_ids = [tid for tid in (tokenizer.eos_token_id, 151645, 151643) if tid is not None]
 
@@ -650,9 +655,12 @@ def train_eagle_v2_on_gpu(
     h_noise_std: float = 0.10,
     h_input_drop: float = 0.20,
     svd_lr_scale: float = 0.15,
+    dual_gpu: bool = False,
 ) -> Dict[str, float]:
-    """Train EAGLE-V2.5 on CUDA GPU with context attention, h_norm noise, SVD warm-start, KL & feature loss."""
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    """Train EAGLE-V2.5 across shared CPU System RAM + GPU 0 (+ GPU 1 parallel replica when dual_gpu)."""
+    use_two_gpus = bool(dual_gpu and torch.cuda.is_available() and torch.cuda.device_count() >= 2)
+    device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+    device_1 = torch.device("cuda:1") if use_two_gpus else None
     mapper, h_all, win_compact, seq_ids, t_ids_compact, t_probs_all = load_sharded_dataset(
         shards_dir, max_vocab=max_vocab, horizon=4
     )
@@ -677,6 +685,15 @@ def train_eagle_v2_on_gpu(
         if total_n > shift:
             valid_next_h[k, : total_n - shift] = seq_ids[: total_n - shift] == seq_ids[shift:]
 
+    # Pin hot System RAM buffers for concurrent async PCIe streaming to both GPUs
+    if torch.cuda.is_available():
+        try:
+            h_all = h_all.pin_memory()
+            win_compact = win_compact.pin_memory()
+            ctx_compact = ctx_compact.pin_memory()
+        except Exception:
+            pass
+
     unique_seqs = sorted(set(seq_ids.tolist()))
     rng = random.Random(42)
     rng.shuffle(unique_seqs)
@@ -686,16 +703,19 @@ def train_eagle_v2_on_gpu(
     train_indices = torch.nonzero(~val_mask, as_tuple=False).squeeze(1)
     val_indices = torch.nonzero(val_mask, as_tuple=False).squeeze(1)
 
-    model = EagleMultiTokenHead(
-        vocab_mapper=mapper,
-        d_model=h_all.size(1),
-        d_draft=d_draft,
-        dropout=dropout,
-        num_blocks=num_blocks,
-        enable_feat_proj=True,
-        use_ctx_attn=use_ctx_attn,
-        max_ctx_len=max_ctx_len,
-    ).to(device)
+    def _build_head(target_dev: torch.device) -> EagleMultiTokenHead:
+        return EagleMultiTokenHead(
+            vocab_mapper=mapper,
+            d_model=h_all.size(1),
+            d_draft=d_draft,
+            dropout=dropout,
+            num_blocks=num_blocks,
+            enable_feat_proj=True,
+            use_ctx_attn=use_ctx_attn,
+            max_ctx_len=max_ctx_len,
+        ).to(target_dev)
+
+    model = _build_head(device)
 
     svd_candidate = svd_warmstart_path or os.path.join(shards_dir, "svd_warmstart.pt")
     if svd_candidate and os.path.isfile(svd_candidate):
@@ -715,13 +735,19 @@ def train_eagle_v2_on_gpu(
         except Exception as exc:
             print(f"[Warm-Start] Skipped SVD cache ({exc}); using random init.", flush=True)
 
+    model_1: Optional[EagleMultiTokenHead] = None
+    if use_two_gpus and device_1 is not None:
+        model_1 = _build_head(device_1)
+        model_1.load_state_dict({k: v.to(device_1) for k, v in model.state_dict().items()})
+
     inf_params = sum(
         p.numel() for n, p in model.named_parameters()
         if not n.startswith("feat_proj.") and n != "lm_head.weight"
     )
     arch_tag = "EAGLE-V2.5 (CtxAttn+Noise)" if use_ctx_attn else "EAGLE-V2"
+    dev_banner = f"{device} + {device_1} (Pinned Shared RAM + 2xGPU Parallel)" if use_two_gpus else f"{device}"
     print("=" * 88)
-    print(f"  {arch_tag} GPU TRAINING ({device})")
+    print(f"  {arch_tag} GPU TRAINING ({dev_banner})")
     print("=" * 88)
     print(f"• Train={train_indices.size(0):,} | Val={val_indices.size(0):,} | Seqs={len(unique_seqs):,}")
     print(
@@ -752,7 +778,8 @@ def train_eagle_v2_on_gpu(
         param_groups.append({"params": svd_params, "lr": lr * svd_lr_scale})
 
     optimizer = torch.optim.AdamW(param_groups, lr=lr, weight_decay=weight_decay)
-    steps_per_epoch = max(1, math.ceil(train_indices.size(0) / batch_size))
+    global_batch = batch_size * (2 if use_two_gpus else 1)
+    steps_per_epoch = max(1, math.ceil(train_indices.size(0) / global_batch))
     total_steps = max(1, epochs * steps_per_epoch)
     warmup_steps = max(10, int(0.05 * total_steps))
 
@@ -769,75 +796,125 @@ def train_eagle_v2_on_gpu(
     w_val_dev = win_compact[val_sample_idx].to(device)
     ctx_val_dev = ctx_compact[val_sample_idx].to(device).long() if use_ctx_attn else None
 
+    def _compute_and_backward(
+        m_gpu: EagleMultiTokenHead,
+        t_dev: torch.device,
+        idx: torch.Tensor,
+        ss_prob: float,
+        scale_div: float,
+        out_loss: List[float],
+    ) -> None:
+        m_gpu.zero_grad(set_to_none=True)
+        hb = h_all[idx].to(t_dev, non_blocking=True).float()
+        wb = win_compact[idx].to(t_dev, non_blocking=True)
+        ctx_b = ctx_compact[idx].to(t_dev, non_blocking=True).long() if use_ctx_attn else None
+
+        logits_list, feats_list = m_gpu.forward_unrolled(
+            hb,
+            wb,
+            scheduled_sample_prob=ss_prob,
+            return_features=True,
+            ctx_tokens=ctx_b,
+            h_noise_std=h_noise_std,
+            h_input_drop=h_input_drop,
+        )
+        loss = torch.tensor(0.0, device=t_dev)
+
+        for k, step_logits in enumerate(logits_list):
+            tgt = wb[:, k + 1]
+            ce = F.cross_entropy(step_logits, tgt, ignore_index=0, label_smoothing=0.03)
+            step_loss = ce if not torch.isnan(ce) else torch.tensor(0.0, device=t_dev)
+
+            if kl_weight > 0.0:
+                ti = t_ids_compact[idx, k, :].to(t_dev, non_blocking=True).long()
+                tp = t_probs_all[idx, k, :].to(t_dev, non_blocking=True).float()
+                valid_m = (ti > 0).float()
+                tp_masked = tp * valid_m
+                mass = tp_masked.sum(dim=-1, keepdim=True)
+                has_t = mass.squeeze(-1) > 0.05
+                if bool(has_t.any()):
+                    norm_tp = tp_masked / mass.clamp(min=1e-6)
+                    logits_m = step_logits.clone()
+                    logits_m[:, 0] = -1e4
+                    gathered_lp = F.log_softmax(logits_m, dim=-1).gather(-1, ti)
+                    kl_rows = (norm_tp * (torch.log(norm_tp.clamp(min=1e-7)) - gathered_lp)).sum(dim=-1)
+                    step_loss = step_loss + kl_weight * kl_rows[has_t].mean()
+
+            if feat_weight > 0.0 and m_gpu.feat_proj is not None:
+                mask_h = valid_next_h[k, idx].to(t_dev, non_blocking=True)
+                if bool(mask_h.any()):
+                    tgt_g_idx = (idx + 1 + k).clamp(max=total_n - 1)
+                    h_tgt_k = h_all[tgt_g_idx].to(t_dev, non_blocking=True).float()[mask_h]
+                    pred_h_k = m_gpu.feat_proj(feats_list[k][mask_h])
+                    cos_l = (1.0 - F.cosine_similarity(pred_h_k, h_tgt_k, dim=-1)).mean()
+                    l1_l = F.smooth_l1_loss(pred_h_k, h_tgt_k)
+                    step_loss = step_loss + feat_weight * (0.5 * cos_l + 0.5 * l1_l)
+
+            loss = loss + step_weights[k] * step_loss
+
+        (loss / scale_div).backward()
+        out_loss.append(float(loss.item()))
+
+    params_0 = [p for p in model.parameters() if p.requires_grad]
+    params_1 = [p for p in model_1.parameters() if p.requires_grad] if model_1 is not None else []
+
     best_top1 = -1.0
     best_val_loss = float("inf")
     best_metrics: Dict[str, float] = {}
 
     for ep in range(1, epochs + 1):
         model.train()
+        if model_1 is not None:
+            model_1.train()
         perm = train_indices[torch.randperm(train_indices.size(0))]
         ep_loss = 0.0
         n_batches = 0
         ss_prob = min(0.25, 0.25 * (ep - 1) / max(1, epochs - 1))
 
-        for start in range(0, perm.size(0), batch_size):
-            idx = perm[start : start + batch_size]
-            hb = h_all[idx].to(device).float()
-            wb = win_compact[idx].to(device)
-            ctx_b = ctx_compact[idx].to(device).long() if use_ctx_attn else None
+        for start in range(0, perm.size(0), global_batch):
+            if model_1 is not None and device_1 is not None:
+                chunk = perm[start : start + global_batch]
+                half = (chunk.size(0) + 1) // 2
+                idx0 = chunk[:half]
+                idx1 = chunk[half:]
+                if idx1.numel() == 0:
+                    losses_0: List[float] = []
+                    _compute_and_backward(model, device, idx0, ss_prob, 1.0, losses_0)
+                    ep_loss += losses_0[0]
+                else:
+                    l0: List[float] = []
+                    l1: List[float] = []
+                    t0 = threading.Thread(target=_compute_and_backward, args=(model, device, idx0, ss_prob, 2.0, l0))
+                    t1 = threading.Thread(target=_compute_and_backward, args=(model_1, device_1, idx1, ss_prob, 2.0, l1))
+                    t0.start()
+                    t1.start()
+                    t0.join()
+                    t1.join()
+                    with torch.no_grad():
+                        for p0, p1 in zip(params_0, params_1):
+                            if p1.grad is not None:
+                                g1_on_0 = p1.grad.to(device)
+                                if p0.grad is None:
+                                    p0.grad = g1_on_0
+                                else:
+                                    p0.grad.add_(g1_on_0)
+                                p1.grad = None
+                    ep_loss += 0.5 * (l0[0] + l1[0])
+            else:
+                idx = perm[start : start + batch_size]
+                losses_s: List[float] = []
+                _compute_and_backward(model, device, idx, ss_prob, 1.0, losses_s)
+                ep_loss += losses_s[0]
 
-            logits_list, feats_list = model.forward_unrolled(
-                hb,
-                wb,
-                scheduled_sample_prob=ss_prob,
-                return_features=True,
-                ctx_tokens=ctx_b,
-                h_noise_std=h_noise_std,
-                h_input_drop=h_input_drop,
-            )
-            loss = torch.tensor(0.0, device=device)
-
-            for k, step_logits in enumerate(logits_list):
-                tgt = wb[:, k + 1]
-                ce = F.cross_entropy(step_logits, tgt, ignore_index=0, label_smoothing=0.03)
-                step_loss = ce if not torch.isnan(ce) else torch.tensor(0.0, device=device)
-
-                # Top-16 Teacher KL Distillation
-                if kl_weight > 0.0:
-                    ti = t_ids_compact[idx, k, :].to(device).long()
-                    tp = t_probs_all[idx, k, :].to(device).float()
-                    valid_m = (ti > 0).float()
-                    tp_masked = tp * valid_m
-                    mass = tp_masked.sum(dim=-1, keepdim=True)
-                    has_t = mass.squeeze(-1) > 0.05
-                    if bool(has_t.any()):
-                        norm_tp = tp_masked / mass.clamp(min=1e-6)
-                        logits_m = step_logits.clone()
-                        logits_m[:, 0] = -1e4
-                        gathered_lp = F.log_softmax(logits_m, dim=-1).gather(-1, ti)
-                        kl_rows = (norm_tp * (torch.log(norm_tp.clamp(min=1e-7)) - gathered_lp)).sum(dim=-1)
-                        step_loss = step_loss + kl_weight * kl_rows[has_t].mean()
-
-                # Next-Hidden-State Feature Alignment
-                if feat_weight > 0.0 and model.feat_proj is not None:
-                    mask_h = valid_next_h[k, idx].to(device)
-                    if bool(mask_h.any()):
-                        tgt_g_idx = (idx + 1 + k).clamp(max=total_n - 1)
-                        h_tgt_k = h_all[tgt_g_idx].to(device).float()[mask_h]
-                        pred_h_k = model.feat_proj(feats_list[k][mask_h])
-                        cos_l = (1.0 - F.cosine_similarity(pred_h_k, h_tgt_k, dim=-1)).mean()
-                        l1_l = F.smooth_l1_loss(pred_h_k, h_tgt_k)
-                        step_loss = step_loss + feat_weight * (0.5 * cos_l + 0.5 * l1_l)
-
-                loss = loss + step_weights[k] * step_loss
-
-            optimizer.zero_grad()
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            torch.nn.utils.clip_grad_norm_(params_0, 1.0)
             optimizer.step()
             scheduler.step()
+            if model_1 is not None and device_1 is not None:
+                with torch.no_grad():
+                    for p0, p1 in zip(params_0, params_1):
+                        p1.data.copy_(p0.data.to(device_1, non_blocking=True))
+                torch.cuda.synchronize(device_1)
 
-            ep_loss += float(loss.item())
             n_batches += 1
 
         avg_loss = ep_loss / max(1, n_batches)
@@ -883,14 +960,18 @@ def _launch_dual_gpu_workers(args, pending: List[Tuple[int, str, str]], shards_d
     Pre-cache HF weights once, then extract across 2 independent GPU worker processes
     (CUDA_VISIBLE_DEVICES=0 and CUDA_VISIBLE_DEVICES=1) for ~2x extraction speed.
     """
-    try:
-        from huggingface_hub import snapshot_download
-        print(f"[Dual-GPU] Ensuring model snapshot is cached before spawning 2 workers: {args.model_id}", flush=True)
-        snapshot_download(repo_id=args.model_id)
-    except Exception as exc:
-        print(f"[Dual-GPU] snapshot_download skipped ({exc}); workers will load from cache.", flush=True)
+    if not os.path.isdir(args.model_id):
+        try:
+            from huggingface_hub import snapshot_download
+            print(f"[Dual-GPU] Ensuring model snapshot is cached before spawning 2 workers: {args.model_id}", flush=True)
+            snapshot_download(repo_id=args.model_id)
+        except Exception as exc:
+            print(f"[Dual-GPU] snapshot_download skipped ({exc}); workers will load from cache.", flush=True)
 
     pending_file = os.path.join(shards_dir, "pending_prompts.json")
+    ready_flag = os.path.join(shards_dir, "_w0_ready.flag")
+    if os.path.isfile(ready_flag):
+        os.remove(ready_flag)
     with open(pending_file, "w", encoding="utf-8") as f:
         json.dump(pending, f)
 
@@ -906,6 +987,12 @@ def _launch_dual_gpu_workers(args, pending: List[Tuple[int, str, str]], shards_d
 
     script_path = os.path.abspath(__file__)
     for wid in range(n_workers):
+        if wid > 0:
+            t_wait = time.perf_counter()
+            while not os.path.isfile(ready_flag) and (time.perf_counter() - t_wait) < 180.0:
+                if procs and procs[0][1].poll() is not None:
+                    break
+                time.sleep(1.0)
         env = os.environ.copy()
         env["CUDA_VISIBLE_DEVICES"] = str(wid)
         env["PYTHONUNBUFFERED"] = "1"
@@ -967,8 +1054,9 @@ def _launch_dual_gpu_workers(args, pending: List[Tuple[int, str, str]], shards_d
 
     if all_toks:
         UsageTierEngine.get_instance().record_14b_tokens(all_toks)
-    if os.path.isfile(pending_file):
-        os.remove(pending_file)
+    for tmpf in (pending_file, ready_flag):
+        if os.path.isfile(tmpf):
+            os.remove(tmpf)
 
 
 def main() -> int:
@@ -1126,6 +1214,7 @@ def main() -> int:
         h_noise_std=args.h_noise,
         h_input_drop=args.h_drop,
         svd_lr_scale=args.svd_lr_scale,
+        dual_gpu=args.dual_gpu,
     )
     return 0
 
