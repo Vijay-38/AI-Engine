@@ -67,15 +67,39 @@ def select_keep_layers(target_layers: int, total_layers: int = 48) -> List[int]:
 
 
 def _resolve_dirs(shards_dir: Optional[str], pruned_init_dir: Optional[str], output_dir: Optional[str]) -> Tuple[str, str, str]:
-    base_tmp = "/kaggle/temp" if os.path.isdir("/kaggle/temp") else os.path.join(os.path.dirname(__file__), "models")
-    base_work = "/kaggle/working" if os.path.isdir("/kaggle/working") else os.path.join(os.path.dirname(__file__), "models")
-    s_dir = os.path.abspath(shards_dir or os.path.join(base_tmp, "distill_shards"))
-    p_dir = os.path.abspath(pruned_init_dir or os.path.join(base_tmp, "pruned_init_hf"))
+    repo_models = os.path.join(os.path.dirname(os.path.abspath(__file__)), "models")
+    base_tmp = "/kaggle/temp" if os.path.isdir("/kaggle/temp") else repo_models
+    base_work = "/kaggle/working" if os.path.isdir("/kaggle/working") else repo_models
+
+    if shards_dir:
+        s_dir = os.path.abspath(shards_dir)
+    else:
+        cand_tmp = os.path.join(base_tmp, "distill_shards")
+        cand_repo = os.path.join(repo_models, "distill_shards")
+        if glob.glob(os.path.join(cand_tmp, "dshard_*.pt")):
+            s_dir = os.path.abspath(cand_tmp)
+        elif glob.glob(os.path.join(cand_repo, "dshard_*.pt")):
+            s_dir = os.path.abspath(cand_repo)
+        else:
+            s_dir = os.path.abspath(cand_tmp)
+
+    if pruned_init_dir:
+        p_dir = os.path.abspath(pruned_init_dir)
+    else:
+        p_tmp = os.path.join(base_tmp, "pruned_init_hf")
+        p_repo = os.path.join(repo_models, "pruned_init_hf")
+        if os.path.isfile(os.path.join(p_tmp, "_PRUNED_META.json")):
+            p_dir = os.path.abspath(p_tmp)
+        elif os.path.isfile(os.path.join(p_repo, "_PRUNED_META.json")):
+            p_dir = os.path.abspath(p_repo)
+        else:
+            p_dir = os.path.abspath(p_tmp)
+
     if output_dir:
         o_dir = os.path.abspath(output_dir)
     else:
         default_work_out = os.path.join(base_work, "healed_student_hf")
-        # Avoid exceeding Kaggle's 19.5 GiB /kaggle/working ceiling when 14 GB pruned_init_hf lives there
+        # Avoid exceeding Kaggle's 19.5 GiB /kaggle/working ceiling when 14 GB weights already reside there
         if os.path.isdir("/kaggle/working") and shutil.disk_usage(base_work).free < 16 * (1024 ** 3):
             o_dir = os.path.abspath("/tmp/healed_student_hf")
             print(f"[Disk Guard] /kaggle/working has <16 GB free; writing FP16 merged HF -> {o_dir}", flush=True)
