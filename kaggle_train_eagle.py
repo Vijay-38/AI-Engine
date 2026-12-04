@@ -641,10 +641,12 @@ def train_eagle_v2_on_gpu(
     d_draft: int = 768,
     num_blocks: int = 3,
     max_vocab: int = 24000,
-    dropout: float = 0.12,
+    dropout: float = 0.20,
     weight_decay: float = 0.05,
     kl_weight: float = 0.5,
     feat_weight: float = 0.25,
+    h_noise: float = 0.08,
+    svd_lr_mult: float = 0.25,
 ) -> Dict[str, float]:
     """Train EAGLE-V2 on CUDA GPU with SVD warm-start, KL distillation, and feature loss."""
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -702,14 +704,33 @@ def train_eagle_v2_on_gpu(
     print(f"  EAGLE-V2 GPU TRAINING ({device})")
     print("=" * 88)
     print(f"• Train={train_indices.size(0):,} | Val={val_indices.size(0):,} | Seqs={len(unique_seqs):,}")
-    print(f"• Vocab={mapper.size:,} | d_draft={d_draft} | Blocks={num_blocks} | Dropout={dropout:.2f} | LR={lr:.1e}")
+    print(f"• Vocab={mapper.size:,} | d_draft={d_draft} | Blocks={num_blocks} | Dropout={dropout:.2f} | h_noise={h_noise:.2f} | LR={lr:.1e}")
     print(f"• Inference Params={inf_params:,} (~{inf_params * 2 / (1024**2):.1f} MB FP16)", flush=True)
 
     step_weights = [1.0 / (1.25 ** k) for k in range(horizon)]
     w_sum = sum(step_weights)
     step_weights = [w / w_sum for w in step_weights]
 
-    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
+    # Differential LR: preserve SVD-warmstarted vocab/projection manifold while training transition core faster
+    svd_param_ids = set()
+    svd_params = []
+    core_params = []
+    for name, p in model.named_parameters():
+        if not p.requires_grad:
+            continue
+        if name.startswith(("proj_h.", "tok_emb.", "lm_head.", "feat_proj.")):
+            if id(p) not in svd_param_ids:
+                svd_param_ids.add(id(p))
+                svd_params.append(p)
+        else:
+            core_params.append(p)
+
+    optimizer = torch.optim.AdamW(
+        [
+            {"params": core_params, "lr": lr, "weight_decay": weight_decay},
+            {"params": svd_params, "lr": lr * svd_lr_mult, "weight_decay": max(weight_decay, 0.08)},
+        ]
+    )
     steps_per_epoch = max(1, math.ceil(train_indices.size(0) / batch_size))
     total_steps = max(1, epochs * steps_per_epoch)
     warmup_steps = max(10, int(0.05 * total_steps))
@@ -740,6 +761,11 @@ def train_eagle_v2_on_gpu(
         for start in range(0, perm.size(0), batch_size):
             idx = perm[start : start + batch_size]
             hb = h_all[idx].to(device).float()
+            if h_noise > 0.0:
+                h_scale = hb.pow(2).mean(dim=-1, keepdim=True).sqrt().clamp(min=1e-4)
+                hb = hb + (h_noise * h_scale) * torch.randn_like(hb)
+            if dropout > 0.0:
+                hb = F.dropout(hb, p=min(0.15, dropout * 0.5), training=True)
             wb = win_compact[idx].to(device)
 
             logits_list, feats_list = model.forward_unrolled(
@@ -929,13 +955,15 @@ def main() -> int:
     parser.add_argument("--epochs", type=int, default=30)
     parser.add_argument("--batch-size", type=int, default=256)
     parser.add_argument("--lr", type=float, default=5e-4)
-    parser.add_argument("--dropout", type=float, default=0.12)
+    parser.add_argument("--dropout", type=float, default=0.20)
     parser.add_argument("--weight-decay", type=float, default=0.05)
     parser.add_argument("--d-draft", type=int, default=768)
     parser.add_argument("--num-blocks", type=int, default=3)
     parser.add_argument("--max-vocab", type=int, default=24000)
     parser.add_argument("--kl-weight", type=float, default=0.5)
     parser.add_argument("--feat-weight", type=float, default=0.25)
+    parser.add_argument("--h-noise", type=float, default=0.08, help="Gaussian noise scale on h_norm during training")
+    parser.add_argument("--svd-lr-mult", type=float, default=0.25, help="LR multiplier for SVD-warmstarted layers")
     parser.add_argument("--drive-dir", type=str, default=None, help="Optional Google Drive folder for auto-resume")
     parser.add_argument("--states-dir", type=str, default=None, help="Override shard cache directory")
     parser.add_argument("--dual-gpu", action="store_true", help="Run 2 parallel GPU workers on Kaggle T4 x2")
@@ -1057,6 +1085,8 @@ def main() -> int:
         weight_decay=args.weight_decay,
         kl_weight=args.kl_weight,
         feat_weight=args.feat_weight,
+        h_noise=args.h_noise,
+        svd_lr_mult=args.svd_lr_mult,
     )
     return 0
 
