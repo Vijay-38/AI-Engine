@@ -996,6 +996,7 @@ def main() -> int:
     parser.add_argument("--states-dir", type=str, default=None, help="Override shard cache directory")
     parser.add_argument("--dual-gpu", action="store_true", help="Run 2 parallel GPU workers on Kaggle T4 x2")
     parser.add_argument("--train-only", action="store_true", help="Skip 14B collection and train on existing shards")
+    parser.add_argument("--reset-corpus", action="store_true", help="Reset corpus_14b.jsonl before collecting from a newly pruned/healed model")
     parser.add_argument("--worker-id", type=int, default=-1, help=argparse.SUPPRESS)
     parser.add_argument("--num-workers", type=int, default=1, help=argparse.SUPPRESS)
     parser.add_argument("--prompts-file", type=str, default=None, help=argparse.SUPPRESS)
@@ -1011,6 +1012,14 @@ def main() -> int:
         sync_from_drive(drive_dir)
         if drive_dir:
             print(f"[Drive Sync] Active persistence directory: {drive_dir}", flush=True)
+
+    if args.reset_corpus and args.worker_id < 0 and not args.train_only:
+        if os.path.isfile(CORPUS_14B_FILE):
+            os.remove(CORPUS_14B_FILE)
+            print(f"[Reset] Cleared old corpus -> {CORPUS_14B_FILE}", flush=True)
+        svd_old = os.path.join(shards_dir, "svd_warmstart.pt")
+        if os.path.isfile(svd_old):
+            os.remove(svd_old)
 
     done_shard_indices = migrate_legacy_states_if_needed(shards_dir)
 

@@ -11,6 +11,7 @@ Enables running large architectures (7B, 14B, 32B) on consumer 8 GB laptops by:
   - Q6: 6-bit Near-Lossless packing (2.67x compression vs FP16)
 """
 
+import ctypes
 import math
 import torch
 import torch.nn as nn
@@ -563,6 +564,32 @@ _cpp_gemv_lib = None
 _cpp_lib_attempted = False
 
 
+class LayerDescC(ctypes.Structure):
+    """C descriptor for one transformer layer passed to unified_forward_layers_avx2."""
+    _fields_ = [
+        ("an_ptr", ctypes.c_void_p),
+        ("q_ptr", ctypes.c_void_p),
+        ("k_ptr", ctypes.c_void_p),
+        ("v_ptr", ctypes.c_void_p),
+        ("qb_ptr", ctypes.c_void_p),
+        ("kb_ptr", ctypes.c_void_p),
+        ("vb_ptr", ctypes.c_void_p),
+        ("ao_ptr", ctypes.c_void_p),
+        ("fn_ptr", ctypes.c_void_p),
+        ("gate_ptr", ctypes.c_void_p),
+        ("up_ptr", ctypes.c_void_p),
+        ("down_ptr", ctypes.c_void_p),
+        ("q_dt", ctypes.c_int32),
+        ("k_dt", ctypes.c_int32),
+        ("v_dt", ctypes.c_int32),
+        ("ao_dt", ctypes.c_int32),
+        ("gate_dt", ctypes.c_int32),
+        ("up_dt", ctypes.c_int32),
+        ("down_dt", ctypes.c_int32),
+        ("active", ctypes.c_int32),
+    ]
+
+
 def _get_native_gemv_lib():
     """Loads OpenMP AVX2 C++ kernel for multi-core parallel GEMV."""
     global _cpp_gemv_lib, _cpp_lib_attempted
@@ -1040,6 +1067,27 @@ def _get_native_gemv_lib():
             if hasattr(lib, "omp_get_threads"):
                 lib.omp_get_threads.argtypes = []
                 lib.omp_get_threads.restype = ctypes.c_int
+
+            if hasattr(lib, "unified_forward_layers_avx2"):
+                lib.unified_forward_layers_avx2.argtypes = [
+                    ctypes.POINTER(LayerDescC),  # layers
+                    ctypes.c_int,                # num_layers
+                    ctypes.c_void_p,             # x_batch
+                    ctypes.c_void_p,             # k_cache
+                    ctypes.c_void_p,             # v_cache
+                    ctypes.c_int,                # batch_size
+                    ctypes.c_int,                # start_pos
+                    ctypes.c_int,                # max_ctx
+                    ctypes.c_int,                # d_model
+                    ctypes.c_int,                # num_heads
+                    ctypes.c_int,                # num_kv_heads
+                    ctypes.c_int,                # head_dim
+                    ctypes.c_int,                # d_ffn
+                    ctypes.c_float,              # eps
+                    ctypes.c_float,              # freq_base
+                    ctypes.c_float,              # gate_threshold
+                ]
+                lib.unified_forward_layers_avx2.restype = None
 
             _cpp_gemv_lib = lib
         except Exception:

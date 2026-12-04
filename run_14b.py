@@ -309,6 +309,9 @@ def execute_unified_14b(
     num_threads: Optional[int] = None,
     tokenizer = None,
     eagle_bypass: float = 0.0,
+    fast_8tps: bool = False,
+    active_layers: Optional[int] = None,
+    gate_thresh: Optional[float] = None,
 ):
     """
     Executes 14B directly from the Single-File Optimized Model Container (.myai).
@@ -392,6 +395,9 @@ def execute_unified_14b(
         max_tokens=max_tokens,
         tokenizer=tokenizer,
         eagle_bypass=eagle_bypass,
+        fast_8tps=fast_8tps,
+        active_layers=active_layers,
+        gate_threshold=gate_thresh,
     ):
         sys.stdout.write(chunk)
         sys.stdout.flush()
@@ -402,6 +408,7 @@ def execute_unified_14b(
     live_report = live_monitor.stop()
 
     stopwatch.add_metric("Model Container", f"Single Unified .myai ({summary['file_size_gb']:.2f} GB)")
+    stopwatch.add_metric("Active C++ Layer Profile", f"{engine.active_layers}/{engine.num_layers} BI layers | FFN gate_thresh={engine.gate_threshold:g}")
     stopwatch.add_metric("Layer Slices Required", "0 (Multi-file sliced blocks permanently eliminated)")
     stopwatch.add_metric("Quantization Architecture", arch_mode_str)
     stopwatch.add_metric("Embedded Compact Vocab", f"{summary['vocab_size']:,} tokens (Method A+C L2/L3 Cached)")
@@ -1427,6 +1434,9 @@ def main():
     parser.add_argument("--myai", type=str, default=None, help="Path to single unified .myai model file (eliminates layer slices)")
     parser.add_argument("--bitnet", action="store_true", help="Enable Multiplication-Free BitNet 1.58-Bit (Ternary {-1, 0, +1}) acceleration")
     parser.add_argument("--eagle-bypass", type=float, default=0.0, help="Confidence threshold (e.g. 0.85) for instant EAGLE-14B token bypass without per-token 14B wait (default: 0.0 = off)")
+    parser.add_argument("--fast-8tps", action="store_true", help="Enable C++ fused BI-active layer + sparse FFN + multi-token EAGLE bypass profile targeting 8+ tok/s")
+    parser.add_argument("--active-layers", type=int, default=None, help="Override BI-ranked active transformer layer count (1..48, default: 48)")
+    parser.add_argument("--gate-thresh", type=float, default=None, help="FFN SwiGLU gate threshold for sparse Up/Down bypass (e.g. -1.5)")
     args = parser.parse_args()
 
     # If --serve is passed, launch OpenAI-compatible REST server directly
@@ -1541,6 +1551,9 @@ def main():
                 num_threads=args.threads,
                 tokenizer=tokenizer,
                 eagle_bypass=args.eagle_bypass,
+                fast_8tps=args.fast_8tps,
+                active_layers=args.active_layers,
+                gate_thresh=args.gate_thresh,
             )
             return
 
@@ -1562,6 +1575,9 @@ def main():
                     num_threads=args.threads,
                     tokenizer=tokenizer,
                     eagle_bypass=args.eagle_bypass,
+                    fast_8tps=args.fast_8tps,
+                    active_layers=args.active_layers,
+                    gate_thresh=args.gate_thresh,
                 )
             except KeyboardInterrupt:
                 print(f"\n{Color.YELLOW}Interrupted. Exiting...{Color.RESET}\n")

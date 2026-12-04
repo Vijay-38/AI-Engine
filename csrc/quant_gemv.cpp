@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cmath>
 #include <cstring>
+#include <vector>
 
 #if defined(_OPENMP)
 #include <omp.h>
@@ -543,9 +544,436 @@ static inline float compute_row_q2_k_avx2(
     return _mm_cvtss_f32(s128);
 }
 
+struct block_q8_K {
+    float   d;          // super-scale = amax / 127.0f
+    int8_t  qs[256];    // quantized values
+    int16_t bsums[16];  // sum of each 16 consecutive qs
+};
+
+static inline int32_t hsum_i32_8(__m256i v) {
+    __m128i lo = _mm256_castsi256_si128(v);
+    __m128i hi = _mm256_extracti128_si256(v, 1);
+    __m128i s128 = _mm_add_epi32(lo, hi);
+    __m128i s64 = _mm_add_epi32(s128, _mm_srli_si128(s128, 8));
+    __m128i s32 = _mm_add_epi32(s64, _mm_srli_si128(s64, 4));
+    return _mm_cvtsi128_si32(s32);
+}
+
+static inline __m128i hsum4_i32(__m256i v0, __m256i v1, __m256i v2, __m256i v3) {
+    __m256i t01 = _mm256_hadd_epi32(v0, v1);
+    __m256i t23 = _mm256_hadd_epi32(v2, v3);
+    __m256i s = _mm256_hadd_epi32(t01, t23);
+    return _mm_add_epi32(_mm256_castsi256_si128(s), _mm256_extracti128_si256(s, 1));
+}
+
+static inline void quantize_row_q8_K(const float* __restrict__ x, block_q8_K* __restrict__ y, int k) {
+    const int nb = k / QK_K;
+    const __m256 sign_mask = _mm256_set1_ps(-0.0f);
+    for (int i = 0; i < nb; ++i) {
+        const float* xb = x + i * QK_K;
+        __m256 maxv = _mm256_setzero_ps();
+        for (int j = 0; j < QK_K; j += 8) {
+            __m256 v = _mm256_andnot_ps(sign_mask, _mm256_loadu_ps(xb + j));
+            maxv = _mm256_max_ps(maxv, v);
+        }
+        __m128 m128 = _mm_max_ps(_mm256_castps256_ps128(maxv), _mm256_extractf128_ps(maxv, 1));
+        m128 = _mm_max_ps(m128, _mm_movehl_ps(m128, m128));
+        m128 = _mm_max_ss(m128, _mm_shuffle_ps(m128, m128, 1));
+        float amax = _mm_cvtss_f32(m128);
+        if (amax < 1e-30f) {
+            y[i].d = 0.0f;
+            memset(y[i].qs, 0, sizeof(y[i].qs));
+            memset(y[i].bsums, 0, sizeof(y[i].bsums));
+            continue;
+        }
+        const float iscale = 127.0f / amax;
+        y[i].d = amax / 127.0f;
+        const __m256 v_is = _mm256_set1_ps(iscale);
+        for (int s = 0; s < 16; ++s) {
+            const float* xs = xb + s * 16;
+            __m256i i0 = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(xs), v_is));
+            __m256i i1 = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(xs + 8), v_is));
+            __m128i i0_lo = _mm256_castsi256_si128(i0);
+            __m128i i0_hi = _mm256_extracti128_si256(i0, 1);
+            __m128i i1_lo = _mm256_castsi256_si128(i1);
+            __m128i i1_hi = _mm256_extracti128_si256(i1, 1);
+            __m128i p16_0 = _mm_packs_epi32(i0_lo, i0_hi);
+            __m128i p16_1 = _mm_packs_epi32(i1_lo, i1_hi);
+            __m128i p8 = _mm_packs_epi16(p16_0, p16_1);
+            _mm_storeu_si128((__m128i*)(y[i].qs + s * 16), p8);
+            __m128i sum16 = _mm_add_epi16(p16_0, p16_1);
+            sum16 = _mm_hadd_epi16(sum16, sum16);
+            sum16 = _mm_hadd_epi16(sum16, sum16);
+            sum16 = _mm_hadd_epi16(sum16, sum16);
+            y[i].bsums[s] = static_cast<int16_t>(_mm_extract_epi16(sum16, 0));
+        }
+    }
+}
+
+static inline void quantize_batch_q8_K_transposed(
+    const float* __restrict__ x_batch,
+    int in_dim,
+    int cur_b,
+    block_q8_K* __restrict__ q8_t,
+    uint8_t* __restrict__ blk_active
+) {
+    const int nb = in_dim / QK_K;
+    const __m256 sign_mask = _mm256_set1_ps(-0.0f);
+    if (blk_active) {
+        memset(blk_active, 0, static_cast<size_t>(nb));
+    }
+    for (int i = 0; i < cur_b; ++i) {
+        const float* x = x_batch + static_cast<size_t>(i) * in_dim;
+        for (int b = 0; b < nb; ++b) {
+            const float* xb = x + b * QK_K;
+            block_q8_K* dst = q8_t + static_cast<size_t>(b) * cur_b + i;
+            __m256 maxv = _mm256_setzero_ps();
+            for (int j = 0; j < QK_K; j += 8) {
+                __m256 v = _mm256_andnot_ps(sign_mask, _mm256_loadu_ps(xb + j));
+                maxv = _mm256_max_ps(maxv, v);
+            }
+            __m128 m128 = _mm_max_ps(_mm256_castps256_ps128(maxv), _mm256_extractf128_ps(maxv, 1));
+            m128 = _mm_max_ps(m128, _mm_movehl_ps(m128, m128));
+            m128 = _mm_max_ss(m128, _mm_shuffle_ps(m128, m128, 1));
+            float amax = _mm_cvtss_f32(m128);
+            if (amax < 1e-30f) {
+                dst->d = 0.0f;
+                memset(dst->qs, 0, sizeof(dst->qs));
+                memset(dst->bsums, 0, sizeof(dst->bsums));
+                continue;
+            }
+            if (blk_active && amax > 1e-4f) {
+                blk_active[b] = 1;
+            }
+            const float iscale = 127.0f / amax;
+            dst->d = amax / 127.0f;
+            const __m256 v_is = _mm256_set1_ps(iscale);
+            for (int s = 0; s < 16; ++s) {
+                const float* xs = xb + s * 16;
+                __m256i i0 = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(xs), v_is));
+                __m256i i1 = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(xs + 8), v_is));
+                __m128i p16_0 = _mm_packs_epi32(_mm256_castsi256_si128(i0), _mm256_extracti128_si256(i0, 1));
+                __m128i p16_1 = _mm_packs_epi32(_mm256_castsi256_si128(i1), _mm256_extracti128_si256(i1, 1));
+                _mm_storeu_si128((__m128i*)(dst->qs + s * 16), _mm_packs_epi16(p16_0, p16_1));
+                __m128i sum16 = _mm_add_epi16(p16_0, p16_1);
+                sum16 = _mm_hadd_epi16(sum16, sum16);
+                sum16 = _mm_hadd_epi16(sum16, sum16);
+                sum16 = _mm_hadd_epi16(sum16, sum16);
+                dst->bsums[s] = static_cast<int16_t>(_mm_extract_epi16(sum16, 0));
+            }
+        }
+    }
+}
+
+} // extern "C"
+
+template <int B>
+static inline void hsum_vec_arr(const __m256i* __restrict__ v, int32_t* __restrict__ out) {
+    if constexpr (B == 4) {
+        _mm_storeu_si128((__m128i*)out, hsum4_i32(v[0], v[1], v[2], v[3]));
+    } else if constexpr (B == 8) {
+        _mm_storeu_si128((__m128i*)(out + 0), hsum4_i32(v[0], v[1], v[2], v[3]));
+        _mm_storeu_si128((__m128i*)(out + 4), hsum4_i32(v[4], v[5], v[6], v[7]));
+    } else {
+        for (int i = 0; i < B; ++i) out[i] = hsum_i32_8(v[i]);
+    }
+}
+
+template <int B>
+static inline void dot_row_q2_k_q8k_t(
+    const block_q2_K* __restrict__ row_blocks,
+    const block_q8_K* __restrict__ q8_t,
+    int num_blocks,
+    float* __restrict__ out
+) {
+    const __m256i mask3_256 = _mm256_set1_epi8(3);
+    const __m128i mask0f_128 = _mm_set1_epi8(0x0F);
+    float sumf[B];
+    for (int i = 0; i < B; ++i) sumf[i] = 0.0f;
+
+    for (int b = 0; b < num_blocks; ++b) {
+        if (b + 2 < num_blocks) {
+            _mm_prefetch(reinterpret_cast<const char*>(row_blocks + b + 2), _MM_HINT_T0);
+        }
+        const block_q2_K* blk = row_blocks + b;
+        const block_q8_K* xbase = q8_t + static_cast<size_t>(b) * B;
+        const float bw_d = ggml_fp16_to_fp32(blk->d);
+        const float bw_min = -ggml_fp16_to_fp32(blk->dmin);
+
+        __m128i sc16_bytes = _mm_loadu_si128((const __m128i*)blk->scales);
+        __m256i mins_16 = _mm256_cvtepu8_epi16(_mm_and_si128(_mm_srli_epi16(sc16_bytes, 4), mask0f_128));
+
+        __m256i min_vec[B];
+        __m256i acc_i32[B];
+        for (int i = 0; i < B; ++i) {
+            min_vec[i] = _mm256_madd_epi16(mins_16, _mm256_loadu_si256((const __m256i*)xbase[i].bsums));
+            acc_i32[i] = _mm256_setzero_si256();
+        }
+        int32_t imin[B];
+        hsum_vec_arr<B>(min_vec, imin);
+
+        for (int half = 0; half < 2; ++half) {
+            const __m256i q32 = _mm256_loadu_si256((const __m256i*)(blk->qs + half * 32));
+            const uint8_t* sc_ptr = blk->scales + half * 8;
+            #pragma GCC unroll 4
+            for (int j = 0; j < 4; ++j) {
+                const __m256i q_j = _mm256_and_si256(_mm256_srli_epi16(q32, j * 2), mask3_256);
+                const __m128i s_lo = _mm_set1_epi16(static_cast<int16_t>(sc_ptr[2 * j] & 0x0F));
+                const __m128i s_hi = _mm_set1_epi16(static_cast<int16_t>(sc_ptr[2 * j + 1] & 0x0F));
+                const __m256i sc_vec = _mm256_set_m128i(s_hi, s_lo);
+                const int qoff = half * 128 + j * 32;
+                for (int i = 0; i < B; ++i) {
+                    const __m256i xv = _mm256_loadu_si256((const __m256i*)(xbase[i].qs + qoff));
+                    const __m256i prod16 = _mm256_maddubs_epi16(q_j, xv);
+                    acc_i32[i] = _mm256_add_epi32(acc_i32[i], _mm256_madd_epi16(prod16, sc_vec));
+                }
+            }
+        }
+
+        int32_t idot[B];
+        hsum_vec_arr<B>(acc_i32, idot);
+        for (int i = 0; i < B; ++i) {
+            sumf[i] += xbase[i].d * (bw_d * static_cast<float>(idot[i]) + bw_min * static_cast<float>(imin[i]));
+        }
+    }
+    for (int i = 0; i < B; ++i) out[i] = sumf[i];
+}
+
+template <int B>
+static inline void dot_row_q3_k_q8k_t(
+    const block_q3_K* __restrict__ row_blocks,
+    const block_q8_K* __restrict__ q8_t,
+    int num_blocks,
+    float* __restrict__ out,
+    const uint8_t* __restrict__ blk_active = nullptr
+) {
+    const uint32_t kmask1 = 0x03030303;
+    const uint32_t kmask2 = 0x0f0f0f0f;
+    const __m256i mask3_256 = _mm256_set1_epi8(3);
+    const __m256i four_256  = _mm256_set1_epi8(4);
+    const __m256i zero_256  = _mm256_setzero_si256();
+    const __m256i offset_32 = _mm256_set1_epi16(32);
+    float sumf[B];
+    for (int i = 0; i < B; ++i) sumf[i] = 0.0f;
+
+    for (int b = 0; b < num_blocks; ++b) {
+        if (blk_active && !blk_active[b]) continue;
+        if (b + 2 < num_blocks) {
+            _mm_prefetch(reinterpret_cast<const char*>(row_blocks + b + 2), _MM_HINT_T0);
+        }
+        const block_q3_K* blk = row_blocks + b;
+        const block_q8_K* xbase = q8_t + static_cast<size_t>(b) * B;
+        const float d_all = ggml_fp16_to_fp32(blk->d);
+
+        uint32_t aux[4];
+        memcpy(aux, blk->scales, 12);
+        uint32_t tmp = aux[2];
+        aux[2] = ((aux[0] >> 4) & kmask2) | (((tmp >> 4) & kmask1) << 4);
+        aux[3] = ((aux[1] >> 4) & kmask2) | (((tmp >> 6) & kmask1) << 4);
+        aux[0] = (aux[0] & kmask2) | (((tmp >> 0) & kmask1) << 4);
+        aux[1] = (aux[1] & kmask2) | (((tmp >> 2) & kmask1) << 4);
+        const uint8_t* scales = reinterpret_cast<const uint8_t*>(aux);
+
+        __m256i sc_16 = _mm256_sub_epi16(_mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i*)aux)), offset_32);
+        __m256i bsum_vec[B];
+        __m256i acc_i32[B];
+        for (int i = 0; i < B; ++i) {
+            bsum_vec[i] = _mm256_madd_epi16(sc_16, _mm256_loadu_si256((const __m256i*)xbase[i].bsums));
+            acc_i32[i] = _mm256_setzero_si256();
+        }
+        int32_t ibsum[B];
+        hsum_vec_arr<B>(bsum_vec, ibsum);
+
+        const __m256i hm32 = _mm256_loadu_si256((const __m256i*)blk->hmask);
+        int is = 0;
+        uint8_t m = 1;
+        for (int n = 0; n < 256; n += 128) {
+            const __m256i q32 = _mm256_loadu_si256((const __m256i*)(blk->qs + (n / 4)));
+            #pragma GCC unroll 4
+            for (int j = 0; j < 4; ++j) {
+                const __m256i v_m = _mm256_set1_epi8(static_cast<char>(m));
+                const __m256i q_j = _mm256_and_si256(_mm256_srli_epi16(q32, j * 2), mask3_256);
+                const __m256i no_hm = _mm256_cmpeq_epi8(_mm256_and_si256(hm32, v_m), zero_256);
+                const __m256i u_w = _mm256_add_epi8(q_j, _mm256_andnot_si256(no_hm, four_256));
+                const __m128i s_lo = _mm_set1_epi16(static_cast<int16_t>(scales[is++]) - 32);
+                const __m128i s_hi = _mm_set1_epi16(static_cast<int16_t>(scales[is++]) - 32);
+                const __m256i sc_vec = _mm256_set_m128i(s_hi, s_lo);
+                const int qoff = n + j * 32;
+                for (int i = 0; i < B; ++i) {
+                    const __m256i xv = _mm256_loadu_si256((const __m256i*)(xbase[i].qs + qoff));
+                    const __m256i prod16 = _mm256_maddubs_epi16(u_w, xv);
+                    acc_i32[i] = _mm256_add_epi32(acc_i32[i], _mm256_madd_epi16(prod16, sc_vec));
+                }
+                m <<= 1;
+            }
+        }
+        int32_t idot[B];
+        hsum_vec_arr<B>(acc_i32, idot);
+        for (int i = 0; i < B; ++i) {
+            sumf[i] += xbase[i].d * d_all * static_cast<float>(idot[i] - 4 * ibsum[i]);
+        }
+    }
+    for (int i = 0; i < B; ++i) out[i] = sumf[i];
+}
+
+template <int B>
+static inline void dot_row_q4_k_q8k_t(
+    const block_q4_K* __restrict__ row_blocks,
+    const block_q8_K* __restrict__ q8_t,
+    int num_blocks,
+    float* __restrict__ out
+) {
+    const __m256i mask0f_256 = _mm256_set1_epi8(0x0F);
+    float sumf[B];
+    for (int i = 0; i < B; ++i) sumf[i] = 0.0f;
+
+    for (int b = 0; b < num_blocks; ++b) {
+        if (b + 2 < num_blocks) {
+            _mm_prefetch(reinterpret_cast<const char*>(row_blocks + b + 2), _MM_HINT_T0);
+        }
+        const block_q4_K* blk = row_blocks + b;
+        const block_q8_K* xbase = q8_t + static_cast<size_t>(b) * B;
+        const float bw_d = ggml_fp16_to_fp32(blk->d);
+        const float bw_min = -ggml_fp16_to_fp32(blk->dmin);
+
+        __m256i acc_d[B];
+        int32_t acc_m[B];
+        for (int i = 0; i < B; ++i) {
+            acc_d[i] = _mm256_setzero_si256();
+            acc_m[i] = 0;
+        }
+        int is = 0;
+        const uint8_t* q = blk->qs;
+        uint8_t sc1, m1, sc2, m2;
+
+        for (int j = 0; j < 256; j += 64) {
+            get_scale_min_k4(is + 0, blk->scales, &sc1, &m1);
+            get_scale_min_k4(is + 1, blk->scales, &sc2, &m2);
+            const __m256i v_sc1 = _mm256_set1_epi16(static_cast<int16_t>(sc1));
+            const __m256i v_sc2 = _mm256_set1_epi16(static_cast<int16_t>(sc2));
+            const int bidx = j / 16;
+            const __m256i q32 = _mm256_loadu_si256((const __m256i*)q);
+            const __m256i u_lo = _mm256_and_si256(q32, mask0f_256);
+            const __m256i u_hi = _mm256_and_si256(_mm256_srli_epi16(q32, 4), mask0f_256);
+
+            for (int i = 0; i < B; ++i) {
+                const block_q8_K* xb = xbase + i;
+                acc_m[i] += static_cast<int32_t>(m1) * (xb->bsums[bidx] + xb->bsums[bidx + 1])
+                          + static_cast<int32_t>(m2) * (xb->bsums[bidx + 2] + xb->bsums[bidx + 3]);
+                const __m256i xv1 = _mm256_loadu_si256((const __m256i*)(xb->qs + j));
+                const __m256i xv2 = _mm256_loadu_si256((const __m256i*)(xb->qs + j + 32));
+                const __m256i p1 = _mm256_maddubs_epi16(u_lo, xv1);
+                const __m256i p2 = _mm256_maddubs_epi16(u_hi, xv2);
+                acc_d[i] = _mm256_add_epi32(acc_d[i], _mm256_add_epi32(_mm256_madd_epi16(p1, v_sc1), _mm256_madd_epi16(p2, v_sc2)));
+            }
+            q += 32;
+            is += 2;
+        }
+        int32_t idot[B];
+        hsum_vec_arr<B>(acc_d, idot);
+        for (int i = 0; i < B; ++i) {
+            sumf[i] += xbase[i].d * (bw_d * static_cast<float>(idot[i]) + bw_min * static_cast<float>(acc_m[i]));
+        }
+    }
+    for (int i = 0; i < B; ++i) out[i] = sumf[i];
+}
+
+template <int B>
+static inline void dot_row_q6_k_q8k_t(
+    const block_q6_K* __restrict__ row_blocks,
+    const block_q8_K* __restrict__ q8_t,
+    int num_blocks,
+    float* __restrict__ out
+) {
+    const __m256i mask0f = _mm256_set1_epi8(0x0F);
+    const __m256i mask03 = _mm256_set1_epi8(0x03);
+    float sumf[B];
+    for (int i = 0; i < B; ++i) sumf[i] = 0.0f;
+
+    for (int b = 0; b < num_blocks; ++b) {
+        if (b + 2 < num_blocks) {
+            _mm_prefetch(reinterpret_cast<const char*>(row_blocks + b + 2), _MM_HINT_T0);
+        }
+        const block_q6_K* blk = row_blocks + b;
+        const block_q8_K* xbase = q8_t + static_cast<size_t>(b) * B;
+        const float d_w = ggml_fp16_to_fp32(blk->d);
+        __m256i sc_16 = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i*)blk->scales));
+
+        __m256i bsum_vec[B];
+        __m256i acc_i32[B];
+        for (int i = 0; i < B; ++i) {
+            bsum_vec[i] = _mm256_madd_epi16(sc_16, _mm256_loadu_si256((const __m256i*)xbase[i].bsums));
+            acc_i32[i] = _mm256_setzero_si256();
+        }
+        int32_t ibsum[B];
+        hsum_vec_arr<B>(bsum_vec, ibsum);
+
+        const uint8_t* ql = blk->ql;
+        const uint8_t* qh = blk->qh;
+        const int8_t* sc = blk->scales;
+
+        for (int n = 0; n < 256; n += 128) {
+            const __m256i ql0 = _mm256_loadu_si256((const __m256i*)ql);
+            const __m256i ql32 = _mm256_loadu_si256((const __m256i*)(ql + 32));
+            const __m256i qh0 = _mm256_loadu_si256((const __m256i*)qh);
+            const __m256i u1 = _mm256_or_si256(_mm256_and_si256(ql0, mask0f), _mm256_slli_epi16(_mm256_and_si256(qh0, mask03), 4));
+            const __m256i u2 = _mm256_or_si256(_mm256_and_si256(ql32, mask0f), _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(qh0, 2), mask03), 4));
+            const __m256i u3 = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(ql0, 4), mask0f), _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(qh0, 4), mask03), 4));
+            const __m256i u4 = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(ql32, 4), mask0f), _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(qh0, 6), mask03), 4));
+            const __m256i sc_1 = _mm256_set_m128i(_mm_set1_epi16(sc[1]), _mm_set1_epi16(sc[0]));
+            const __m256i sc_2 = _mm256_set_m128i(_mm_set1_epi16(sc[3]), _mm_set1_epi16(sc[2]));
+            const __m256i sc_3 = _mm256_set_m128i(_mm_set1_epi16(sc[5]), _mm_set1_epi16(sc[4]));
+            const __m256i sc_4 = _mm256_set_m128i(_mm_set1_epi16(sc[7]), _mm_set1_epi16(sc[6]));
+
+            for (int i = 0; i < B; ++i) {
+                const int8_t* xp = xbase[i].qs + n;
+                const __m256i p1 = _mm256_maddubs_epi16(u1, _mm256_loadu_si256((const __m256i*)(xp + 0)));
+                const __m256i p2 = _mm256_maddubs_epi16(u2, _mm256_loadu_si256((const __m256i*)(xp + 32)));
+                const __m256i p3 = _mm256_maddubs_epi16(u3, _mm256_loadu_si256((const __m256i*)(xp + 64)));
+                const __m256i p4 = _mm256_maddubs_epi16(u4, _mm256_loadu_si256((const __m256i*)(xp + 96)));
+                acc_i32[i] = _mm256_add_epi32(acc_i32[i], _mm256_madd_epi16(p1, sc_1));
+                acc_i32[i] = _mm256_add_epi32(acc_i32[i], _mm256_madd_epi16(p2, sc_2));
+                acc_i32[i] = _mm256_add_epi32(acc_i32[i], _mm256_madd_epi16(p3, sc_3));
+                acc_i32[i] = _mm256_add_epi32(acc_i32[i], _mm256_madd_epi16(p4, sc_4));
+            }
+            ql += 64; qh += 32; sc += 8;
+        }
+        int32_t idot[B];
+        hsum_vec_arr<B>(acc_i32, idot);
+        for (int i = 0; i < B; ++i) {
+            sumf[i] += xbase[i].d * d_w * static_cast<float>(idot[i] - 32 * ibsum[i]);
+        }
+    }
+    for (int i = 0; i < B; ++i) out[i] = sumf[i];
+}
+
+template <int B>
+static inline void dot_row_dispatch_q8k_t(
+    const void* __restrict__ w_ptr,
+    int32_t dtype,
+    int row,
+    const block_q8_K* __restrict__ q8_t,
+    int num_blocks,
+    float* __restrict__ out,
+    const uint8_t* __restrict__ blk_active = nullptr
+) {
+    if (dtype == 10) {
+        dot_row_q2_k_q8k_t<B>(static_cast<const block_q2_K*>(w_ptr) + static_cast<size_t>(row) * num_blocks, q8_t, num_blocks, out);
+    } else if (dtype == 11) {
+        dot_row_q3_k_q8k_t<B>(static_cast<const block_q3_K*>(w_ptr) + static_cast<size_t>(row) * num_blocks, q8_t, num_blocks, out, blk_active);
+    } else if (dtype == 12) {
+        dot_row_q4_k_q8k_t<B>(static_cast<const block_q4_K*>(w_ptr) + static_cast<size_t>(row) * num_blocks, q8_t, num_blocks, out);
+    } else if (dtype == 14) {
+        dot_row_q6_k_q8k_t<B>(static_cast<const block_q6_K*>(w_ptr) + static_cast<size_t>(row) * num_blocks, q8_t, num_blocks, out);
+    } else {
+        for (int i = 0; i < B; ++i) out[i] = 0.0f;
+    }
+}
+
+extern "C" {
+
 /**
- * Native AVX2 OpenMP GEMV for raw GGUF Q2_K quantized tensor directly from mmapped block.
- * Zero decompression buffer needed; stream reads directly from virtual memory.
+ * High-speed Q8_K integer AVX2 GEMV for raw GGUF Q2_K quantized tensor.
  */
 EXPORT_API void ggml_gemv_q2_k_avx2(
     const void* __restrict__ raw_tensor,
@@ -556,11 +984,60 @@ EXPORT_API void ggml_gemv_q2_k_avx2(
 ) {
     const block_q2_K* blocks = static_cast<const block_q2_K*>(raw_tensor);
     const int num_blocks_per_row = in_dim / QK_K;
-    const __m128i mask3 = _mm_set1_epi8(3);
+
+    block_q8_K q8_stack[128];
+    std::vector<block_q8_K> q8_heap;
+    block_q8_K* qx = q8_stack;
+    if (num_blocks_per_row > 128) {
+        q8_heap.resize(num_blocks_per_row);
+        qx = q8_heap.data();
+    }
+    quantize_row_q8_K(x, qx, in_dim);
+
+    const __m256i mask3_256 = _mm256_set1_epi8(3);
+    const __m128i mask0f_128 = _mm_set1_epi8(0x0F);
 
     #pragma omp parallel for schedule(static)
     for (int row = 0; row < out_dim; ++row) {
-        y[row] = compute_row_q2_k_avx2(blocks + static_cast<size_t>(row) * num_blocks_per_row, x, num_blocks_per_row, mask3);
+        const block_q2_K* row_blocks = blocks + static_cast<size_t>(row) * num_blocks_per_row;
+        float sumf = 0.0f;
+
+        for (int b = 0; b < num_blocks_per_row; ++b) {
+            if (b + 2 < num_blocks_per_row) {
+                _mm_prefetch(reinterpret_cast<const char*>(row_blocks + b + 2), _MM_HINT_T0);
+            }
+            const block_q2_K* blk = row_blocks + b;
+            const block_q8_K* xb = qx + b;
+
+            const float d = xb->d * ggml_fp16_to_fp32(blk->d);
+            const float dmin = -xb->d * ggml_fp16_to_fp32(blk->dmin);
+
+            __m128i sc16_bytes = _mm_loadu_si128((const __m128i*)blk->scales);
+            __m256i mins_16 = _mm256_cvtepu8_epi16(_mm_and_si128(_mm_srli_epi16(sc16_bytes, 4), mask0f_128));
+            __m256i bsums_16 = _mm256_loadu_si256((const __m256i*)xb->bsums);
+            int32_t imin = hsum_i32_8(_mm256_madd_epi16(mins_16, bsums_16));
+
+            __m256i acc_i32 = _mm256_setzero_si256();
+            for (int half = 0; half < 2; ++half) {
+                const __m256i q32 = _mm256_loadu_si256((const __m256i*)(blk->qs + half * 32));
+                const uint8_t* sc_ptr = blk->scales + half * 8;
+                const int8_t* qx_ptr = xb->qs + half * 128;
+
+                #pragma GCC unroll 4
+                for (int j = 0; j < 4; ++j) {
+                    const __m256i q_j = _mm256_and_si256(_mm256_srli_epi16(q32, j * 2), mask3_256);
+                    const __m256i xv = _mm256_loadu_si256((const __m256i*)(qx_ptr + j * 32));
+                    const __m256i prod16 = _mm256_maddubs_epi16(q_j, xv);
+                    const __m128i s_lo = _mm_set1_epi16(static_cast<int16_t>(sc_ptr[2 * j] & 0x0F));
+                    const __m128i s_hi = _mm_set1_epi16(static_cast<int16_t>(sc_ptr[2 * j + 1] & 0x0F));
+                    const __m256i sc_vec = _mm256_set_m128i(s_hi, s_lo);
+                    acc_i32 = _mm256_add_epi32(acc_i32, _mm256_madd_epi16(prod16, sc_vec));
+                }
+            }
+            int32_t idot = hsum_i32_8(acc_i32);
+            sumf += d * static_cast<float>(idot) + dmin * static_cast<float>(imin);
+        }
+        y[row] = sumf;
     }
 }
 
@@ -725,9 +1202,27 @@ EXPORT_API void ggml_gemm_batch_q2_k_avx2(
     int out_dim,
     int batch_size
 ) {
+    if (batch_size <= 1) {
+        if (batch_size == 1) {
+            ggml_gemv_q2_k_avx2(raw_tensor, x_batch, y_batch, in_dim, out_dim);
+        }
+        return;
+    }
+
     const block_q2_K* blocks = static_cast<const block_q2_K*>(raw_tensor);
     const int num_blocks_per_row = in_dim / QK_K;
-    const __m128i mask3 = _mm_set1_epi8(3);
+
+    std::vector<block_q8_K> q8_batch(static_cast<size_t>(batch_size) * num_blocks_per_row);
+    for (int i = 0; i < batch_size; ++i) {
+        quantize_row_q8_K(
+            x_batch + static_cast<size_t>(i) * in_dim,
+            q8_batch.data() + static_cast<size_t>(i) * num_blocks_per_row,
+            in_dim
+        );
+    }
+
+    const __m256i mask3_256 = _mm256_set1_epi8(3);
+    const __m128i mask0f_128 = _mm_set1_epi8(0x0F);
 
     for (int b_start = 0; b_start < batch_size; b_start += 8) {
         int b_end = (b_start + 8 < batch_size) ? b_start + 8 : batch_size;
@@ -735,79 +1230,58 @@ EXPORT_API void ggml_gemm_batch_q2_k_avx2(
 
         #pragma omp parallel for schedule(static)
         for (int row = 0; row < out_dim; ++row) {
-            __m256 acc[8];
-            for (int i = 0; i < cur_b; ++i) {
-                acc[i] = _mm256_setzero_ps();
-            }
+            float sumf[8] = {0.0f};
             const block_q2_K* row_blocks = blocks + static_cast<size_t>(row) * num_blocks_per_row;
 
             for (int b = 0; b < num_blocks_per_row; ++b) {
+                if (b + 2 < num_blocks_per_row) {
+                    _mm_prefetch(reinterpret_cast<const char*>(row_blocks + b + 2), _MM_HINT_T0);
+                }
                 const block_q2_K* blk = row_blocks + b;
-                const float d = ggml_fp16_to_fp32(blk->d);
-                const float min = ggml_fp16_to_fp32(blk->dmin);
-                const uint8_t* q = blk->qs;
-                const uint8_t* scales = blk->scales;
+                const float bw_d = ggml_fp16_to_fp32(blk->d);
+                const float bw_min = -ggml_fp16_to_fp32(blk->dmin);
+
+                __m128i sc16_bytes = _mm_loadu_si128((const __m128i*)blk->scales);
+                __m256i mins_16 = _mm256_cvtepu8_epi16(_mm_and_si128(_mm_srli_epi16(sc16_bytes, 4), mask0f_128));
+
+                int32_t imin[8] = {0};
+                __m256i acc_i32[8];
+                for (int i = 0; i < cur_b; ++i) {
+                    const block_q8_K* xb = q8_batch.data() + static_cast<size_t>(b_start + i) * num_blocks_per_row + b;
+                    __m256i bsums_16 = _mm256_loadu_si256((const __m256i*)xb->bsums);
+                    imin[i] = hsum_i32_8(_mm256_madd_epi16(mins_16, bsums_16));
+                    acc_i32[i] = _mm256_setzero_si256();
+                }
 
                 for (int half = 0; half < 2; ++half) {
-                    const uint8_t* q_ptr = q + half * 32;
-                    const uint8_t* sc_ptr = scales + half * 8;
-
-                    __m128i q16_1 = _mm_loadu_si128((const __m128i*)q_ptr);
-                    __m128i q16_2 = _mm_loadu_si128((const __m128i*)(q_ptr + 16));
+                    const __m256i q32 = _mm256_loadu_si256((const __m256i*)(blk->qs + half * 32));
+                    const uint8_t* sc_ptr = blk->scales + half * 8;
 
                     #pragma GCC unroll 4
                     for (int j = 0; j < 4; ++j) {
-                        int shift = j * 2;
-                        uint8_t sc1 = sc_ptr[2 * j];
-                        uint8_t sc2 = sc_ptr[2 * j + 1];
-
-                        float dl1 = d * static_cast<float>(sc1 & 0x0F);
-                        float ml1 = min * static_cast<float>(sc1 >> 4);
-                        float dl2 = d * static_cast<float>(sc2 & 0x0F);
-                        float ml2 = min * static_cast<float>(sc2 >> 4);
-
-                        __m128i s1 = _mm_and_si128(_mm_srli_epi16(q16_1, shift), mask3);
-                        __m128i s2 = _mm_and_si128(_mm_srli_epi16(q16_2, shift), mask3);
-
-                        __m256 q1_lo = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(s1));
-                        __m256 q1_hi = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(s1, 8)));
-                        __m256 q2_lo = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(s2));
-                        __m256 q2_hi = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(s2, 8)));
-
-                        __m256 v_dl1 = _mm256_set1_ps(dl1);
-                        __m256 v_ml1 = _mm256_set1_ps(ml1);
-                        __m256 v_dl2 = _mm256_set1_ps(dl2);
-                        __m256 v_ml2 = _mm256_set1_ps(ml2);
+                        const __m256i q_j = _mm256_and_si256(_mm256_srli_epi16(q32, j * 2), mask3_256);
+                        const __m128i s_lo = _mm_set1_epi16(static_cast<int16_t>(sc_ptr[2 * j] & 0x0F));
+                        const __m128i s_hi = _mm_set1_epi16(static_cast<int16_t>(sc_ptr[2 * j + 1] & 0x0F));
+                        const __m256i sc_vec = _mm256_set_m128i(s_hi, s_lo);
 
                         for (int i = 0; i < cur_b; ++i) {
-                            int bi = b_start + i;
-                            const float* blk_x = x_batch + static_cast<size_t>(bi) * in_dim + b * QK_K + half * 128 + j * 32;
-                            __m256 x1_lo = _mm256_loadu_ps(blk_x);
-                            __m256 x1_hi = _mm256_loadu_ps(blk_x + 8);
-                            __m256 prod1 = _mm256_fmadd_ps(q1_lo, x1_lo, _mm256_mul_ps(q1_hi, x1_hi));
-                            __m256 sumx1_vec = _mm256_add_ps(x1_lo, x1_hi);
-
-                            __m256 x2_lo = _mm256_loadu_ps(blk_x + 16);
-                            __m256 x2_hi = _mm256_loadu_ps(blk_x + 24);
-                            __m256 prod2 = _mm256_fmadd_ps(q2_lo, x2_lo, _mm256_mul_ps(q2_hi, x2_hi));
-                            __m256 sumx2_vec = _mm256_add_ps(x2_lo, x2_hi);
-
-                            __m256 res1 = _mm256_fmsub_ps(prod1, v_dl1, _mm256_mul_ps(sumx1_vec, v_ml1));
-                            __m256 res2 = _mm256_fmsub_ps(prod2, v_dl2, _mm256_mul_ps(sumx2_vec, v_ml2));
-                            acc[i] = _mm256_add_ps(acc[i], _mm256_add_ps(res1, res2));
+                            const block_q8_K* xb = q8_batch.data() + static_cast<size_t>(b_start + i) * num_blocks_per_row + b;
+                            const __m256i xv = _mm256_loadu_si256((const __m256i*)(xb->qs + half * 128 + j * 32));
+                            const __m256i prod16 = _mm256_maddubs_epi16(q_j, xv);
+                            acc_i32[i] = _mm256_add_epi32(acc_i32[i], _mm256_madd_epi16(prod16, sc_vec));
                         }
                     }
+                }
+
+                for (int i = 0; i < cur_b; ++i) {
+                    const float xd = q8_batch[static_cast<size_t>(b_start + i) * num_blocks_per_row + b].d;
+                    int32_t idot = hsum_i32_8(acc_i32[i]);
+                    sumf[i] += xd * (bw_d * static_cast<float>(idot) + bw_min * static_cast<float>(imin[i]));
                 }
             }
 
             for (int i = 0; i < cur_b; ++i) {
-                int bi = b_start + i;
-                __m128 lo = _mm256_castps256_ps128(acc[i]);
-                __m128 hi = _mm256_extractf128_ps(acc[i], 1);
-                __m128 s128 = _mm_add_ps(lo, hi);
-                s128 = _mm_hadd_ps(s128, s128);
-                s128 = _mm_hadd_ps(s128, s128);
-                y_batch[static_cast<size_t>(bi) * out_dim + row] = _mm_cvtss_f32(s128);
+                y_batch[static_cast<size_t>(b_start + i) * out_dim + row] = sumf[i];
             }
         }
     }
@@ -888,86 +1362,76 @@ EXPORT_API void ggml_gemv_q3_k_avx2(
     const block_q3_K* blocks = static_cast<const block_q3_K*>(raw_tensor);
     const int num_blocks_per_row = in_dim / QK_K;
 
+    block_q8_K q8_stack[128];
+    std::vector<block_q8_K> q8_heap;
+    block_q8_K* qx = q8_stack;
+    if (num_blocks_per_row > 128) {
+        q8_heap.resize(num_blocks_per_row);
+        qx = q8_heap.data();
+    }
+    quantize_row_q8_K(x, qx, in_dim);
+
     const uint32_t kmask1 = 0x03030303;
     const uint32_t kmask2 = 0x0f0f0f0f;
-    const __m128i mask3 = _mm_set1_epi8(3);
-    const __m128i four  = _mm_set1_epi8(4);
+    const __m256i mask3_256 = _mm256_set1_epi8(3);
+    const __m256i four_256  = _mm256_set1_epi8(4);
+    const __m256i zero_256  = _mm256_setzero_si256();
+    const __m256i offset_32 = _mm256_set1_epi16(32);
 
     #pragma omp parallel for schedule(static)
     for (int row = 0; row < out_dim; ++row) {
-        __m256 row_acc = _mm256_setzero_ps();
+        float sumf = 0.0f;
         const block_q3_K* row_blocks = blocks + static_cast<size_t>(row) * num_blocks_per_row;
 
         for (int b = 0; b < num_blocks_per_row; ++b) {
+            if (b + 2 < num_blocks_per_row) {
+                _mm_prefetch(reinterpret_cast<const char*>(row_blocks + b + 2), _MM_HINT_T0);
+            }
             const block_q3_K* blk = row_blocks + b;
-            const float d_all = ggml_fp16_to_fp32(blk->d);
-            const uint8_t* q = blk->qs;
-            const uint8_t* hm = blk->hmask;
-            const float* blk_x = x + b * QK_K;
+            const block_q8_K* xb = qx + b;
+            const float d_all = xb->d * ggml_fp16_to_fp32(blk->d);
 
             uint32_t aux[4];
             memcpy(aux, blk->scales, 12);
-
             uint32_t tmp = aux[2];
             aux[2] = ((aux[0] >> 4) & kmask2) | (((tmp >> 4) & kmask1) << 4);
             aux[3] = ((aux[1] >> 4) & kmask2) | (((tmp >> 6) & kmask1) << 4);
             aux[0] = (aux[0] & kmask2) | (((tmp >> 0) & kmask1) << 4);
             aux[1] = (aux[1] & kmask2) | (((tmp >> 2) & kmask1) << 4);
+            const uint8_t* scales = reinterpret_cast<const uint8_t*>(aux);
 
-            const int8_t* scales = reinterpret_cast<const int8_t*>(aux);
+            __m256i sc_16 = _mm256_sub_epi16(_mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i*)aux)), offset_32);
+            __m256i bsums_16 = _mm256_loadu_si256((const __m256i*)xb->bsums);
+            int32_t ibsum = hsum_i32_8(_mm256_madd_epi16(sc_16, bsums_16));
 
+            const __m256i hm32 = _mm256_loadu_si256((const __m256i*)blk->hmask);
+            __m256i acc_i32 = _mm256_setzero_si256();
             int is = 0;
             uint8_t m = 1;
 
             for (int n = 0; n < 256; n += 128) {
-                int shift = 0;
+                const __m256i q32 = _mm256_loadu_si256((const __m256i*)(blk->qs + (n / 4)));
+                const int8_t* qx_ptr = xb->qs + n;
+                #pragma GCC unroll 4
                 for (int j = 0; j < 4; ++j) {
-                    float dl1 = d_all * static_cast<float>(scales[is++] - 32);
-                    float dl2 = d_all * static_cast<float>(scales[is++] - 32);
-                    const float* x_ptr = blk_x + n + j * 32;
+                    const __m256i v_m = _mm256_set1_epi8(static_cast<char>(m));
+                    const __m256i q_j = _mm256_and_si256(_mm256_srli_epi16(q32, j * 2), mask3_256);
+                    const __m256i no_hm = _mm256_cmpeq_epi8(_mm256_and_si256(hm32, v_m), zero_256);
+                    const __m256i u_w = _mm256_add_epi8(q_j, _mm256_andnot_si256(no_hm, four_256));
 
-                    __m128i q16_1 = _mm_loadu_si128((const __m128i*)q);
-                    __m128i q16_2 = _mm_loadu_si128((const __m128i*)(q + 16));
-                    __m128i hm16_1 = _mm_loadu_si128((const __m128i*)hm);
-                    __m128i hm16_2 = _mm_loadu_si128((const __m128i*)(hm + 16));
-
-                    __m128i v_m = _mm_set1_epi8(m);
-                    __m128i q_s1 = _mm_and_si128(_mm_srli_epi16(q16_1, shift), mask3);
-                    __m128i q_s2 = _mm_and_si128(_mm_srli_epi16(q16_2, shift), mask3);
-
-                    __m128i off1 = _mm_and_si128(_mm_cmpeq_epi8(_mm_and_si128(hm16_1, v_m), _mm_setzero_si128()), four);
-                    __m128i off2 = _mm_and_si128(_mm_cmpeq_epi8(_mm_and_si128(hm16_2, v_m), _mm_setzero_si128()), four);
-
-                    __m128i w1 = _mm_sub_epi8(q_s1, off1);
-                    __m128i w2 = _mm_sub_epi8(q_s2, off2);
-
-                    __m256 w1_lo = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(w1));
-                    __m256 w1_hi = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(w1, 8)));
-                    __m256 x1_lo = _mm256_loadu_ps(x_ptr);
-                    __m256 x1_hi = _mm256_loadu_ps(x_ptr + 8);
-                    __m256 p1 = _mm256_fmadd_ps(w1_lo, x1_lo, _mm256_mul_ps(w1_hi, x1_hi));
-
-                    __m256 w2_lo = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(w2));
-                    __m256 w2_hi = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(w2, 8)));
-                    __m256 x2_lo = _mm256_loadu_ps(x_ptr + 16);
-                    __m256 x2_hi = _mm256_loadu_ps(x_ptr + 24);
-                    __m256 p2 = _mm256_fmadd_ps(w2_lo, x2_lo, _mm256_mul_ps(w2_hi, x2_hi));
-
-                    row_acc = _mm256_fmadd_ps(p1, _mm256_set1_ps(dl1), row_acc);
-                    row_acc = _mm256_fmadd_ps(p2, _mm256_set1_ps(dl2), row_acc);
-
-                    shift += 2;
+                    const __m256i xv = _mm256_loadu_si256((const __m256i*)(qx_ptr + j * 32));
+                    const __m256i prod16 = _mm256_maddubs_epi16(u_w, xv);
+                    const __m128i s_lo = _mm_set1_epi16(static_cast<int16_t>(scales[is++]) - 32);
+                    const __m128i s_hi = _mm_set1_epi16(static_cast<int16_t>(scales[is++]) - 32);
+                    const __m256i sc_vec = _mm256_set_m128i(s_hi, s_lo);
+                    acc_i32 = _mm256_add_epi32(acc_i32, _mm256_madd_epi16(prod16, sc_vec));
                     m <<= 1;
                 }
-                q += 32;
             }
+            int32_t idot = hsum_i32_8(acc_i32);
+            sumf += d_all * static_cast<float>(idot - 4 * ibsum);
         }
-        __m128 lo = _mm256_castps256_ps128(row_acc);
-        __m128 hi = _mm256_extractf128_ps(row_acc, 1);
-        __m128 s128 = _mm_add_ps(lo, hi);
-        s128 = _mm_hadd_ps(s128, s128);
-        s128 = _mm_hadd_ps(s128, s128);
-        y[row] = _mm_cvtss_f32(s128);
+        y[row] = sumf;
     }
 }
 
@@ -1086,13 +1550,31 @@ EXPORT_API void ggml_gemm_batch_q3_k_avx2(
     int out_dim,
     int batch_size
 ) {
+    if (batch_size <= 1) {
+        if (batch_size == 1) {
+            ggml_gemv_q3_k_avx2(raw_tensor, x_batch, y_batch, in_dim, out_dim);
+        }
+        return;
+    }
+
     const block_q3_K* blocks = static_cast<const block_q3_K*>(raw_tensor);
     const int num_blocks_per_row = in_dim / QK_K;
 
+    std::vector<block_q8_K> q8_batch(static_cast<size_t>(batch_size) * num_blocks_per_row);
+    for (int i = 0; i < batch_size; ++i) {
+        quantize_row_q8_K(
+            x_batch + static_cast<size_t>(i) * in_dim,
+            q8_batch.data() + static_cast<size_t>(i) * num_blocks_per_row,
+            in_dim
+        );
+    }
+
     const uint32_t kmask1 = 0x03030303;
     const uint32_t kmask2 = 0x0f0f0f0f;
-    const __m128i mask3 = _mm_set1_epi8(3);
-    const __m128i four  = _mm_set1_epi8(4);
+    const __m256i mask3_256 = _mm256_set1_epi8(3);
+    const __m256i four_256  = _mm256_set1_epi8(4);
+    const __m256i zero_256  = _mm256_setzero_si256();
+    const __m256i offset_32 = _mm256_set1_epi16(32);
 
     for (int b_start = 0; b_start < batch_size; b_start += 8) {
         int b_end = (b_start + 8 < batch_size) ? b_start + 8 : batch_size;
@@ -1100,88 +1582,70 @@ EXPORT_API void ggml_gemm_batch_q3_k_avx2(
 
         #pragma omp parallel for schedule(static)
         for (int row = 0; row < out_dim; ++row) {
-            __m256 acc[8];
-            for (int i = 0; i < cur_b; ++i) {
-                acc[i] = _mm256_setzero_ps();
-            }
+            float sumf[8] = {0.0f};
             const block_q3_K* row_blocks = blocks + static_cast<size_t>(row) * num_blocks_per_row;
 
             for (int b = 0; b < num_blocks_per_row; ++b) {
+                if (b + 2 < num_blocks_per_row) {
+                    _mm_prefetch(reinterpret_cast<const char*>(row_blocks + b + 2), _MM_HINT_T0);
+                }
                 const block_q3_K* blk = row_blocks + b;
                 const float d_all = ggml_fp16_to_fp32(blk->d);
-                const uint8_t* q = blk->qs;
-                const uint8_t* hm = blk->hmask;
 
                 uint32_t aux[4];
                 memcpy(aux, blk->scales, 12);
-
                 uint32_t tmp = aux[2];
                 aux[2] = ((aux[0] >> 4) & kmask2) | (((tmp >> 4) & kmask1) << 4);
                 aux[3] = ((aux[1] >> 4) & kmask2) | (((tmp >> 6) & kmask1) << 4);
                 aux[0] = (aux[0] & kmask2) | (((tmp >> 0) & kmask1) << 4);
                 aux[1] = (aux[1] & kmask2) | (((tmp >> 2) & kmask1) << 4);
+                const uint8_t* scales = reinterpret_cast<const uint8_t*>(aux);
 
-                const int8_t* scales = reinterpret_cast<const int8_t*>(aux);
+                __m256i sc_16 = _mm256_sub_epi16(_mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i*)aux)), offset_32);
+                int32_t ibsum[8] = {0};
+                __m256i acc_i32[8];
+                for (int i = 0; i < cur_b; ++i) {
+                    const block_q8_K* xb = q8_batch.data() + static_cast<size_t>(b_start + i) * num_blocks_per_row + b;
+                    ibsum[i] = hsum_i32_8(_mm256_madd_epi16(sc_16, _mm256_loadu_si256((const __m256i*)xb->bsums)));
+                    acc_i32[i] = _mm256_setzero_si256();
+                }
 
+                const __m256i hm32 = _mm256_loadu_si256((const __m256i*)blk->hmask);
                 int is = 0;
                 uint8_t m = 1;
 
                 for (int n = 0; n < 256; n += 128) {
-                    int shift = 0;
+                    const __m256i q32 = _mm256_loadu_si256((const __m256i*)(blk->qs + (n / 4)));
                     #pragma GCC unroll 4
                     for (int j = 0; j < 4; ++j) {
-                        float dl1 = d_all * static_cast<float>(scales[is++] - 32);
-                        float dl2 = d_all * static_cast<float>(scales[is++] - 32);
+                        const __m256i v_m = _mm256_set1_epi8(static_cast<char>(m));
+                        const __m256i q_j = _mm256_and_si256(_mm256_srli_epi16(q32, j * 2), mask3_256);
+                        const __m256i no_hm = _mm256_cmpeq_epi8(_mm256_and_si256(hm32, v_m), zero_256);
+                        const __m256i u_w = _mm256_add_epi8(q_j, _mm256_andnot_si256(no_hm, four_256));
 
-                        __m128i q16_1 = _mm_loadu_si128((const __m128i*)q);
-                        __m128i q16_2 = _mm_loadu_si128((const __m128i*)(q + 16));
-                        __m128i hm16_1 = _mm_loadu_si128((const __m128i*)hm);
-                        __m128i hm16_2 = _mm_loadu_si128((const __m128i*)(hm + 16));
-
-                        __m128i v_m = _mm_set1_epi8(m);
-                        __m128i q_s1 = _mm_and_si128(_mm_srli_epi16(q16_1, shift), mask3);
-                        __m128i q_s2 = _mm_and_si128(_mm_srli_epi16(q16_2, shift), mask3);
-
-                        __m128i off1 = _mm_and_si128(_mm_cmpeq_epi8(_mm_and_si128(hm16_1, v_m), _mm_setzero_si128()), four);
-                        __m128i off2 = _mm_and_si128(_mm_cmpeq_epi8(_mm_and_si128(hm16_2, v_m), _mm_setzero_si128()), four);
-
-                        __m128i w1 = _mm_sub_epi8(q_s1, off1);
-                        __m128i w2 = _mm_sub_epi8(q_s2, off2);
-
-                        __m256 w1_lo = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(w1)), _mm256_set1_ps(dl1));
-                        __m256 w1_hi = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(w1, 8))), _mm256_set1_ps(dl1));
-
-                        __m256 w2_lo = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(w2)), _mm256_set1_ps(dl2));
-                        __m256 w2_hi = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(w2, 8))), _mm256_set1_ps(dl2));
+                        const __m128i s_lo = _mm_set1_epi16(static_cast<int16_t>(scales[is++]) - 32);
+                        const __m128i s_hi = _mm_set1_epi16(static_cast<int16_t>(scales[is++]) - 32);
+                        const __m256i sc_vec = _mm256_set_m128i(s_hi, s_lo);
 
                         for (int i = 0; i < cur_b; ++i) {
-                            int bi = b_start + i;
-                            const float* blk_x = x_batch + static_cast<size_t>(bi) * in_dim + b * QK_K + n + j * 32;
-                            __m256 x1_lo = _mm256_loadu_ps(blk_x);
-                            __m256 x1_hi = _mm256_loadu_ps(blk_x + 8);
-                            __m256 p1 = _mm256_fmadd_ps(w1_lo, x1_lo, _mm256_mul_ps(w1_hi, x1_hi));
-
-                            __m256 x2_lo = _mm256_loadu_ps(blk_x + 16);
-                            __m256 x2_hi = _mm256_loadu_ps(blk_x + 24);
-                            __m256 p2 = _mm256_fmadd_ps(w2_lo, x2_lo, _mm256_mul_ps(w2_hi, x2_hi));
-
-                            acc[i] = _mm256_add_ps(acc[i], _mm256_add_ps(p1, p2));
+                            const block_q8_K* xb = q8_batch.data() + static_cast<size_t>(b_start + i) * num_blocks_per_row + b;
+                            const __m256i xv = _mm256_loadu_si256((const __m256i*)(xb->qs + n + j * 32));
+                            const __m256i prod16 = _mm256_maddubs_epi16(u_w, xv);
+                            acc_i32[i] = _mm256_add_epi32(acc_i32[i], _mm256_madd_epi16(prod16, sc_vec));
                         }
-
-                        shift += 2;
                         m <<= 1;
                     }
-                    q += 32;
+                }
+
+                for (int i = 0; i < cur_b; ++i) {
+                    const float xd = q8_batch[static_cast<size_t>(b_start + i) * num_blocks_per_row + b].d;
+                    int32_t idot = hsum_i32_8(acc_i32[i]);
+                    sumf[i] += xd * d_all * static_cast<float>(idot - 4 * ibsum[i]);
                 }
             }
+
             for (int i = 0; i < cur_b; ++i) {
-                int bi = b_start + i;
-                __m128 lo = _mm256_castps256_ps128(acc[i]);
-                __m128 hi = _mm256_extractf128_ps(acc[i], 1);
-                __m128 s128 = _mm_add_ps(lo, hi);
-                s128 = _mm_hadd_ps(s128, s128);
-                s128 = _mm_hadd_ps(s128, s128);
-                y_batch[static_cast<size_t>(bi) * out_dim + row] = _mm_cvtss_f32(s128);
+                y_batch[static_cast<size_t>(b_start + i) * out_dim + row] = sumf[i];
             }
         }
     }
@@ -1402,9 +1866,61 @@ EXPORT_API void ggml_gemv_q4_k_avx2(
     const block_q4_K* blocks = static_cast<const block_q4_K*>(raw_tensor);
     const int num_blocks_per_row = in_dim / QK_K;
 
+    block_q8_K q8_stack[128];
+    std::vector<block_q8_K> q8_heap;
+    block_q8_K* qx = q8_stack;
+    if (num_blocks_per_row > 128) {
+        q8_heap.resize(num_blocks_per_row);
+        qx = q8_heap.data();
+    }
+    quantize_row_q8_K(x, qx, in_dim);
+
+    const __m256i mask0f_256 = _mm256_set1_epi8(0x0F);
+    const __m256i ones_16    = _mm256_set1_epi16(1);
+
     #pragma omp parallel for schedule(static)
     for (int row = 0; row < out_dim; ++row) {
-        y[row] = compute_row_q4_k_avx2(blocks + static_cast<size_t>(row) * num_blocks_per_row, x, num_blocks_per_row);
+        const block_q4_K* row_blocks = blocks + static_cast<size_t>(row) * num_blocks_per_row;
+        float sumf = 0.0f;
+
+        for (int b = 0; b < num_blocks_per_row; ++b) {
+            if (b + 2 < num_blocks_per_row) {
+                _mm_prefetch(reinterpret_cast<const char*>(row_blocks + b + 2), _MM_HINT_T0);
+            }
+            const block_q4_K* blk = row_blocks + b;
+            const block_q8_K* xb = qx + b;
+            const float d = xb->d * ggml_fp16_to_fp32(blk->d);
+            const float dmin = -xb->d * ggml_fp16_to_fp32(blk->dmin);
+
+            int32_t acc_d = 0;
+            int32_t acc_m = 0;
+            int is = 0;
+            const uint8_t* q = blk->qs;
+            uint8_t sc1, m1, sc2, m2;
+
+            for (int j = 0; j < 256; j += 64) {
+                get_scale_min_k4(is + 0, blk->scales, &sc1, &m1);
+                get_scale_min_k4(is + 1, blk->scales, &sc2, &m2);
+                int bidx = j / 16;
+                acc_m += static_cast<int32_t>(m1) * (xb->bsums[bidx] + xb->bsums[bidx + 1])
+                       + static_cast<int32_t>(m2) * (xb->bsums[bidx + 2] + xb->bsums[bidx + 3]);
+
+                const __m256i q32 = _mm256_loadu_si256((const __m256i*)q);
+                const __m256i u_lo = _mm256_and_si256(q32, mask0f_256);
+                const __m256i u_hi = _mm256_and_si256(_mm256_srli_epi16(q32, 4), mask0f_256);
+
+                const __m256i xv1 = _mm256_loadu_si256((const __m256i*)(xb->qs + j));
+                const __m256i xv2 = _mm256_loadu_si256((const __m256i*)(xb->qs + j + 32));
+                int32_t p1 = hsum_i32_8(_mm256_madd_epi16(_mm256_maddubs_epi16(u_lo, xv1), ones_16));
+                int32_t p2 = hsum_i32_8(_mm256_madd_epi16(_mm256_maddubs_epi16(u_hi, xv2), ones_16));
+                acc_d += static_cast<int32_t>(sc1) * p1 + static_cast<int32_t>(sc2) * p2;
+
+                q += 32;
+                is += 2;
+            }
+            sumf += d * static_cast<float>(acc_d) + dmin * static_cast<float>(acc_m);
+        }
+        y[row] = sumf;
     }
 }
 
@@ -1434,7 +1950,7 @@ EXPORT_API void ggml_gemv_masked_q4_k_avx2(
 }
 
 /**
- * Native AVX2 OpenMP Batch GEMM for Q4_K (Weight-Tiled Multiplying).
+ * Native AVX2 OpenMP Batch GEMM for Q4_K (Q8_K Weight-Tiled Multiplying).
  */
 EXPORT_API void ggml_gemm_batch_q4_k_avx2(
     const void* __restrict__ raw_tensor,
@@ -1444,15 +1960,68 @@ EXPORT_API void ggml_gemm_batch_q4_k_avx2(
     int out_dim,
     int batch_size
 ) {
+    if (batch_size <= 1) {
+        if (batch_size == 1) {
+            ggml_gemv_q4_k_avx2(raw_tensor, x_batch, y_batch, in_dim, out_dim);
+        }
+        return;
+    }
     const block_q4_K* blocks = static_cast<const block_q4_K*>(raw_tensor);
     const int num_blocks_per_row = in_dim / QK_K;
+    std::vector<block_q8_K> q8_batch(static_cast<size_t>(batch_size) * num_blocks_per_row);
+    for (int i = 0; i < batch_size; ++i) {
+        quantize_row_q8_K(x_batch + static_cast<size_t>(i) * in_dim, q8_batch.data() + static_cast<size_t>(i) * num_blocks_per_row, in_dim);
+    }
+    const __m256i mask0f_256 = _mm256_set1_epi8(0x0F);
+    const __m256i ones_16    = _mm256_set1_epi16(1);
 
-    #pragma omp parallel for schedule(static)
-    for (int row = 0; row < out_dim; ++row) {
-        const block_q4_K* row_blocks = blocks + static_cast<size_t>(row) * num_blocks_per_row;
-        for (int i = 0; i < batch_size; ++i) {
-            const float* blk_x = x_batch + static_cast<size_t>(i) * in_dim;
-            y_batch[static_cast<size_t>(i) * out_dim + row] = compute_row_q4_k_avx2(row_blocks, blk_x, num_blocks_per_row);
+    for (int b_start = 0; b_start < batch_size; b_start += 8) {
+        int b_end = (b_start + 8 < batch_size) ? b_start + 8 : batch_size;
+        int cur_b = b_end - b_start;
+
+        #pragma omp parallel for schedule(static)
+        for (int row = 0; row < out_dim; ++row) {
+            float sumf[8] = {0.0f};
+            const block_q4_K* row_blocks = blocks + static_cast<size_t>(row) * num_blocks_per_row;
+            for (int b = 0; b < num_blocks_per_row; ++b) {
+                const block_q4_K* blk = row_blocks + b;
+                const float bw_d = ggml_fp16_to_fp32(blk->d);
+                const float bw_min = -ggml_fp16_to_fp32(blk->dmin);
+                int32_t acc_d[8] = {0};
+                int32_t acc_m[8] = {0};
+                int is = 0;
+                const uint8_t* q = blk->qs;
+                uint8_t sc1, m1, sc2, m2;
+
+                for (int j = 0; j < 256; j += 64) {
+                    get_scale_min_k4(is + 0, blk->scales, &sc1, &m1);
+                    get_scale_min_k4(is + 1, blk->scales, &sc2, &m2);
+                    int bidx = j / 16;
+                    const __m256i q32 = _mm256_loadu_si256((const __m256i*)q);
+                    const __m256i u_lo = _mm256_and_si256(q32, mask0f_256);
+                    const __m256i u_hi = _mm256_and_si256(_mm256_srli_epi16(q32, 4), mask0f_256);
+
+                    for (int i = 0; i < cur_b; ++i) {
+                        const block_q8_K* xb = q8_batch.data() + static_cast<size_t>(b_start + i) * num_blocks_per_row + b;
+                        acc_m[i] += static_cast<int32_t>(m1) * (xb->bsums[bidx] + xb->bsums[bidx + 1])
+                                  + static_cast<int32_t>(m2) * (xb->bsums[bidx + 2] + xb->bsums[bidx + 3]);
+                        const __m256i xv1 = _mm256_loadu_si256((const __m256i*)(xb->qs + j));
+                        const __m256i xv2 = _mm256_loadu_si256((const __m256i*)(xb->qs + j + 32));
+                        int32_t p1 = hsum_i32_8(_mm256_madd_epi16(_mm256_maddubs_epi16(u_lo, xv1), ones_16));
+                        int32_t p2 = hsum_i32_8(_mm256_madd_epi16(_mm256_maddubs_epi16(u_hi, xv2), ones_16));
+                        acc_d[i] += static_cast<int32_t>(sc1) * p1 + static_cast<int32_t>(sc2) * p2;
+                    }
+                    q += 32;
+                    is += 2;
+                }
+                for (int i = 0; i < cur_b; ++i) {
+                    const float xd = q8_batch[static_cast<size_t>(b_start + i) * num_blocks_per_row + b].d;
+                    sumf[i] += xd * (bw_d * static_cast<float>(acc_d[i]) + bw_min * static_cast<float>(acc_m[i]));
+                }
+            }
+            for (int i = 0; i < cur_b; ++i) {
+                y_batch[static_cast<size_t>(b_start + i) * out_dim + row] = sumf[i];
+            }
         }
     }
 }
@@ -1529,8 +2098,69 @@ static inline float dot_q6_K_128(
     return _mm_cvtss_f32(s128);
 }
 
+static inline float compute_row_q6_k_q8k_avx2(
+    const block_q6_K* __restrict__ row_blocks,
+    const block_q8_K* __restrict__ qx,
+    int num_blocks_per_row
+) {
+    const __m256i mask0f = _mm256_set1_epi8(0x0F);
+    const __m256i mask03 = _mm256_set1_epi8(0x03);
+    float sumf = 0.0f;
+
+    for (int b = 0; b < num_blocks_per_row; ++b) {
+        if (b + 2 < num_blocks_per_row) {
+            _mm_prefetch(reinterpret_cast<const char*>(row_blocks + b + 2), _MM_HINT_T0);
+        }
+        const block_q6_K* blk = row_blocks + b;
+        const block_q8_K* xb = qx + b;
+        const float d = xb->d * ggml_fp16_to_fp32(blk->d);
+
+        __m256i sc_16 = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i*)blk->scales));
+        __m256i bsums_16 = _mm256_loadu_si256((const __m256i*)xb->bsums);
+        int32_t ibsum = hsum_i32_8(_mm256_madd_epi16(sc_16, bsums_16));
+
+        __m256i acc_i32 = _mm256_setzero_si256();
+        const uint8_t* ql = blk->ql;
+        const uint8_t* qh = blk->qh;
+        const int8_t* sc = blk->scales;
+
+        for (int n = 0; n < 256; n += 128) {
+            const __m256i ql0 = _mm256_loadu_si256((const __m256i*)ql);
+            const __m256i ql32 = _mm256_loadu_si256((const __m256i*)(ql + 32));
+            const __m256i qh0 = _mm256_loadu_si256((const __m256i*)qh);
+
+            const __m256i u1 = _mm256_or_si256(_mm256_and_si256(ql0, mask0f), _mm256_slli_epi16(_mm256_and_si256(qh0, mask03), 4));
+            const __m256i u2 = _mm256_or_si256(_mm256_and_si256(ql32, mask0f), _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(qh0, 2), mask03), 4));
+            const __m256i u3 = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(ql0, 4), mask0f), _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(qh0, 4), mask03), 4));
+            const __m256i u4 = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(ql32, 4), mask0f), _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(qh0, 6), mask03), 4));
+
+            const int8_t* xp = xb->qs + n;
+            const __m256i p1 = _mm256_maddubs_epi16(u1, _mm256_loadu_si256((const __m256i*)(xp + 0)));
+            const __m256i p2 = _mm256_maddubs_epi16(u2, _mm256_loadu_si256((const __m256i*)(xp + 32)));
+            const __m256i p3 = _mm256_maddubs_epi16(u3, _mm256_loadu_si256((const __m256i*)(xp + 64)));
+            const __m256i p4 = _mm256_maddubs_epi16(u4, _mm256_loadu_si256((const __m256i*)(xp + 96)));
+
+            const __m256i sc_1 = _mm256_set_m128i(_mm_set1_epi16(sc[1]), _mm_set1_epi16(sc[0]));
+            const __m256i sc_2 = _mm256_set_m128i(_mm_set1_epi16(sc[3]), _mm_set1_epi16(sc[2]));
+            const __m256i sc_3 = _mm256_set_m128i(_mm_set1_epi16(sc[5]), _mm_set1_epi16(sc[4]));
+            const __m256i sc_4 = _mm256_set_m128i(_mm_set1_epi16(sc[7]), _mm_set1_epi16(sc[6]));
+
+            acc_i32 = _mm256_add_epi32(acc_i32, _mm256_madd_epi16(p1, sc_1));
+            acc_i32 = _mm256_add_epi32(acc_i32, _mm256_madd_epi16(p2, sc_2));
+            acc_i32 = _mm256_add_epi32(acc_i32, _mm256_madd_epi16(p3, sc_3));
+            acc_i32 = _mm256_add_epi32(acc_i32, _mm256_madd_epi16(p4, sc_4));
+
+            ql += 64;
+            qh += 32;
+            sc += 8;
+        }
+        sumf += d * static_cast<float>(hsum_i32_8(acc_i32) - 32 * ibsum);
+    }
+    return sumf;
+}
+
 /**
- * Native AVX2 OpenMP GEMV for raw GGUF Q6_K quantized tensor directly from mmapped block.
+ * High-speed Q8_K integer AVX2 GEMV for raw GGUF Q6_K quantized tensor.
  */
 EXPORT_API void ggml_gemv_q6_k_avx2(
     const void* __restrict__ raw_tensor,
@@ -1542,34 +2172,23 @@ EXPORT_API void ggml_gemv_q6_k_avx2(
     const block_q6_K* blocks = static_cast<const block_q6_K*>(raw_tensor);
     const int num_blocks_per_row = in_dim / QK_K;
 
+    block_q8_K q8_stack[128];
+    std::vector<block_q8_K> q8_heap;
+    block_q8_K* qx = q8_stack;
+    if (num_blocks_per_row > 128) {
+        q8_heap.resize(num_blocks_per_row);
+        qx = q8_heap.data();
+    }
+    quantize_row_q8_K(x, qx, in_dim);
+
     #pragma omp parallel for schedule(static)
     for (int row = 0; row < out_dim; ++row) {
-        float row_sum = 0.0f;
-        const block_q6_K* row_blocks = blocks + static_cast<size_t>(row) * num_blocks_per_row;
-
-        for (int b = 0; b < num_blocks_per_row; ++b) {
-            const block_q6_K* blk = row_blocks + b;
-            const float d = ggml_fp16_to_fp32(blk->d);
-            const uint8_t* ql = blk->ql;
-            const uint8_t* qh = blk->qh;
-            const int8_t* sc = blk->scales;
-            const float* blk_x = x + b * QK_K;
-
-            for (int n = 0; n < 256; n += 128) {
-                const float* x_sub = blk_x + n;
-                row_sum += dot_q6_K_128(ql, qh, sc, x_sub, d);
-                ql += 64;
-                qh += 32;
-                sc += 8;
-            }
-        }
-        y[row] = row_sum;
+        y[row] = compute_row_q6_k_q8k_avx2(blocks + static_cast<size_t>(row) * num_blocks_per_row, qx, num_blocks_per_row);
     }
 }
 
 /**
- * Native AVX2 OpenMP GEMV for Q6_K with cold tier row skipping (Strategy C).
- * If skip_mask[row] is non-zero, sets y[row] = -10000.0f and completely skips compute.
+ * High-speed Q8_K integer AVX2 GEMV for Q6_K with cold tier row skipping (Strategy C).
  */
 EXPORT_API void ggml_gemv_masked_q6_k_avx2(
     const void* __restrict__ raw_tensor,
@@ -1582,32 +2201,22 @@ EXPORT_API void ggml_gemv_masked_q6_k_avx2(
     const block_q6_K* blocks = static_cast<const block_q6_K*>(raw_tensor);
     const int num_blocks_per_row = in_dim / QK_K;
 
+    block_q8_K q8_stack[128];
+    std::vector<block_q8_K> q8_heap;
+    block_q8_K* qx = q8_stack;
+    if (num_blocks_per_row > 128) {
+        q8_heap.resize(num_blocks_per_row);
+        qx = q8_heap.data();
+    }
+    quantize_row_q8_K(x, qx, in_dim);
+
     #pragma omp parallel for schedule(guided)
     for (int row = 0; row < out_dim; ++row) {
         if (skip_mask && skip_mask[row]) {
             y[row] = -10000.0f;
             continue;
         }
-        float row_sum = 0.0f;
-        const block_q6_K* row_blocks = blocks + static_cast<size_t>(row) * num_blocks_per_row;
-
-        for (int b = 0; b < num_blocks_per_row; ++b) {
-            const block_q6_K* blk = row_blocks + b;
-            const float d = ggml_fp16_to_fp32(blk->d);
-            const uint8_t* ql = blk->ql;
-            const uint8_t* qh = blk->qh;
-            const int8_t* sc = blk->scales;
-            const float* blk_x = x + b * QK_K;
-
-            for (int n = 0; n < 256; n += 128) {
-                const float* x_sub = blk_x + n;
-                row_sum += dot_q6_K_128(ql, qh, sc, x_sub, d);
-                ql += 64;
-                qh += 32;
-                sc += 8;
-            }
-        }
-        y[row] = row_sum;
+        y[row] = compute_row_q6_k_q8k_avx2(blocks + static_cast<size_t>(row) * num_blocks_per_row, qx, num_blocks_per_row);
     }
 }
 
@@ -1653,8 +2262,31 @@ EXPORT_API void ggml_gemv_candidates_q6_k_avx2(
     }
 }
 
+} // extern "C"
+
+template <int B>
+static inline void gemm_batch_q6_k_t_impl(
+    const block_q6_K* __restrict__ blocks,
+    const block_q8_K* __restrict__ q8_t,
+    float* __restrict__ y_batch,
+    int b_start,
+    int out_dim,
+    int num_blocks
+) {
+    #pragma omp parallel for schedule(static, 32)
+    for (int row = 0; row < out_dim; ++row) {
+        float sumf[B];
+        dot_row_q6_k_q8k_t<B>(blocks + static_cast<size_t>(row) * num_blocks, q8_t, num_blocks, sumf);
+        for (int i = 0; i < B; ++i) {
+            y_batch[static_cast<size_t>(b_start + i) * out_dim + row] = sumf[i];
+        }
+    }
+}
+
+extern "C" {
+
 /**
- * Native AVX2 OpenMP Batch GEMM for Q6_K (Weight-Tiled Multiplying).
+ * Native AVX2 OpenMP Q8_K Block-Transposed Batch GEMM for Q6_K (LM Head / Weights).
  */
 EXPORT_API void ggml_gemm_batch_q6_k_avx2(
     const void* __restrict__ raw_tensor,
@@ -1664,30 +2296,28 @@ EXPORT_API void ggml_gemm_batch_q6_k_avx2(
     int out_dim,
     int batch_size
 ) {
-    const block_q6_K* blocks = static_cast<const block_q6_K*>(raw_tensor);
-    const int num_blocks_per_row = in_dim / QK_K;
-
-    #pragma omp parallel for schedule(static)
-    for (int row = 0; row < out_dim; ++row) {
-        float row_sums[256] = {0.0f};
-        const block_q6_K* row_blocks = blocks + static_cast<size_t>(row) * num_blocks_per_row;
-
-        for (int b = 0; b < num_blocks_per_row; ++b) {
-            const block_q6_K* blk = row_blocks + b;
-            const float d = ggml_fp16_to_fp32(blk->d);
-            const uint8_t* ql = blk->ql;
-            const uint8_t* qh = blk->qh;
-            const int8_t* sc = blk->scales;
-
-            for (int i = 0; i < batch_size; ++i) {
-                const float* blk_x = x_batch + static_cast<size_t>(i) * in_dim + b * QK_K;
-                row_sums[i] += dot_q6_K_128(ql, qh, sc, blk_x, d);
-                row_sums[i] += dot_q6_K_128(ql + 64, qh + 32, sc + 8, blk_x + 128, d);
-            }
+    if (batch_size <= 1) {
+        if (batch_size == 1) {
+            ggml_gemv_q6_k_avx2(raw_tensor, x_batch, y_batch, in_dim, out_dim);
         }
+        return;
+    }
+    const block_q6_K* blocks = static_cast<const block_q6_K*>(raw_tensor);
+    const int num_blocks = in_dim / QK_K;
+    std::vector<block_q8_K> q8_t(static_cast<size_t>(num_blocks) * 8);
 
-        for (int i = 0; i < batch_size; ++i) {
-            y_batch[static_cast<size_t>(i) * out_dim + row] = row_sums[i];
+    for (int b_start = 0; b_start < batch_size; b_start += 8) {
+        int cur_b = (b_start + 8 < batch_size) ? 8 : (batch_size - b_start);
+        quantize_batch_q8_K_transposed(x_batch + static_cast<size_t>(b_start) * in_dim, in_dim, cur_b, q8_t.data(), nullptr);
+        switch (cur_b) {
+            case 1: gemm_batch_q6_k_t_impl<1>(blocks, q8_t.data(), y_batch, b_start, out_dim, num_blocks); break;
+            case 2: gemm_batch_q6_k_t_impl<2>(blocks, q8_t.data(), y_batch, b_start, out_dim, num_blocks); break;
+            case 3: gemm_batch_q6_k_t_impl<3>(blocks, q8_t.data(), y_batch, b_start, out_dim, num_blocks); break;
+            case 4: gemm_batch_q6_k_t_impl<4>(blocks, q8_t.data(), y_batch, b_start, out_dim, num_blocks); break;
+            case 5: gemm_batch_q6_k_t_impl<5>(blocks, q8_t.data(), y_batch, b_start, out_dim, num_blocks); break;
+            case 6: gemm_batch_q6_k_t_impl<6>(blocks, q8_t.data(), y_batch, b_start, out_dim, num_blocks); break;
+            case 7: gemm_batch_q6_k_t_impl<7>(blocks, q8_t.data(), y_batch, b_start, out_dim, num_blocks); break;
+            case 8: gemm_batch_q6_k_t_impl<8>(blocks, q8_t.data(), y_batch, b_start, out_dim, num_blocks); break;
         }
     }
 }
@@ -1931,32 +2561,34 @@ EXPORT_API void rope_f32(
     float freq_base
 ) {
     const int half_dim = head_dim / 2;
-    for (int h = 0; h < n_heads; ++h) {
-        float* q_head = q + h * head_dim;
+    float cos_tab[256];
+    float sin_tab[256];
+    if (half_dim <= 256) {
         for (int i = 0; i < half_dim; ++i) {
             float theta = std::pow(freq_base, -2.0f * static_cast<float>(i) / static_cast<float>(head_dim));
             float angle = static_cast<float>(pos) * theta;
-            float cos_a = std::cos(angle);
-            float sin_a = std::sin(angle);
-
-            float q0 = q_head[i];
-            float q1 = q_head[i + half_dim];
-            q_head[i]            = q0 * cos_a - q1 * sin_a;
-            q_head[i + half_dim] = q0 * sin_a + q1 * cos_a;
+            cos_tab[i] = std::cos(angle);
+            sin_tab[i] = std::sin(angle);
         }
-    }
-    for (int h = 0; h < n_kv_heads; ++h) {
-        float* k_head = k + h * head_dim;
-        for (int i = 0; i < half_dim; ++i) {
-            float theta = std::pow(freq_base, -2.0f * static_cast<float>(i) / static_cast<float>(head_dim));
-            float angle = static_cast<float>(pos) * theta;
-            float cos_a = std::cos(angle);
-            float sin_a = std::sin(angle);
-
-            float k0 = k_head[i];
-            float k1 = k_head[i + half_dim];
-            k_head[i]            = k0 * cos_a - k1 * sin_a;
-            k_head[i + half_dim] = k0 * sin_a + k1 * cos_a;
+        for (int h = 0; h < n_heads; ++h) {
+            float* q_head = q + h * head_dim;
+            for (int i = 0; i < half_dim; ++i) {
+                float cos_a = cos_tab[i], sin_a = sin_tab[i];
+                float q0 = q_head[i];
+                float q1 = q_head[i + half_dim];
+                q_head[i]            = q0 * cos_a - q1 * sin_a;
+                q_head[i + half_dim] = q0 * sin_a + q1 * cos_a;
+            }
+        }
+        for (int h = 0; h < n_kv_heads; ++h) {
+            float* k_head = k + h * head_dim;
+            for (int i = 0; i < half_dim; ++i) {
+                float cos_a = cos_tab[i], sin_a = sin_tab[i];
+                float k0 = k_head[i];
+                float k1 = k_head[i + half_dim];
+                k_head[i]            = k0 * cos_a - k1 * sin_a;
+                k_head[i + half_dim] = k0 * sin_a + k1 * cos_a;
+            }
         }
     }
 }
@@ -2475,6 +3107,365 @@ EXPORT_API void gemv_bitnet_base3_masked_avx2(
             row_sum += dot_base3_160(blk_x, blk->qs, scale);
         }
         y[row] = row_sum;
+    }
+}
+
+struct LayerDescC {
+    const float* an_ptr;
+    const void*  q_ptr;
+    const void*  k_ptr;
+    const void*  v_ptr;
+    const float* qb_ptr;
+    const float* kb_ptr;
+    const float* vb_ptr;
+    const void*  ao_ptr;
+    const float* fn_ptr;
+    const void*  gate_ptr;
+    const void*  up_ptr;
+    const void*  down_ptr;
+    int32_t q_dt;
+    int32_t k_dt;
+    int32_t v_dt;
+    int32_t ao_dt;
+    int32_t gate_dt;
+    int32_t up_dt;
+    int32_t down_dt;
+    int32_t active;
+};
+
+struct UnifiedScratch {
+    std::vector<float> x_norm;
+    std::vector<float> q_batch;
+    std::vector<float> k_batch;
+    std::vector<float> v_batch;
+    std::vector<float> attn_out;
+    std::vector<float> gate_buf;
+    std::vector<float> act_batch;
+    std::vector<block_q8_K> q8_t;
+    std::vector<uint8_t> blk_active;
+    std::vector<float> cos_tab;
+    std::vector<float> sin_tab;
+
+    void ensure(int batch_size, int max_tile, int d_model, int q_dim, int kv_dim, int d_ffn, int half_dim) {
+        size_t need_xn = static_cast<size_t>(max_tile) * d_model;
+        if (x_norm.size() < need_xn) x_norm.resize(need_xn);
+        size_t need_q = static_cast<size_t>(max_tile) * q_dim;
+        if (q_batch.size() < need_q) q_batch.resize(need_q);
+        if (attn_out.size() < need_q) attn_out.resize(need_q);
+        size_t need_kv = static_cast<size_t>(max_tile) * kv_dim;
+        if (k_batch.size() < need_kv) k_batch.resize(need_kv);
+        if (v_batch.size() < need_kv) v_batch.resize(need_kv);
+        size_t need_act = static_cast<size_t>(max_tile) * d_ffn;
+        if (gate_buf.size() < need_act) gate_buf.resize(need_act);
+        if (act_batch.size() < need_act) act_batch.resize(need_act);
+        int max_blocks = (d_ffn > d_model ? d_ffn : d_model);
+        max_blocks = (max_blocks > q_dim ? max_blocks : q_dim) / QK_K;
+        size_t need_q8 = static_cast<size_t>(max_blocks) * max_tile;
+        if (q8_t.size() < need_q8) q8_t.resize(need_q8);
+        if (blk_active.size() < static_cast<size_t>(max_blocks)) blk_active.resize(max_blocks);
+        size_t need_rope = static_cast<size_t>(batch_size) * half_dim;
+        if (cos_tab.size() < need_rope) cos_tab.resize(need_rope);
+        if (sin_tab.size() < need_rope) sin_tab.resize(need_rope);
+    }
+};
+
+} // extern "C"
+
+template <int B>
+static void unified_run_layer_tile(
+    const LayerDescC& lw,
+    float* __restrict__ x_tile,
+    float* __restrict__ k_layer,
+    float* __restrict__ v_layer,
+    const float* __restrict__ cos_tile,
+    const float* __restrict__ sin_tile,
+    int tile_start_pos,
+    int max_ctx,
+    int d_model,
+    int n_heads,
+    int n_kv_heads,
+    int head_dim,
+    int d_ffn,
+    float eps,
+    float gate_threshold,
+    UnifiedScratch& sc
+) {
+    const int q_dim = n_heads * head_dim;
+    const int kv_dim = n_kv_heads * head_dim;
+    const int half_dim = head_dim / 2;
+    const int nb_model = d_model / QK_K;
+    const int nb_q = q_dim / QK_K;
+    const int nb_ffn = d_ffn / QK_K;
+
+    // 1. Attention RMSNorm + Single Q8_K Block-Transposed Quantization
+    for (int i = 0; i < B; ++i) {
+        const float* src = x_tile + static_cast<size_t>(i) * d_model;
+        float* dst = sc.x_norm.data() + static_cast<size_t>(i) * d_model;
+        if (lw.an_ptr) {
+            rms_norm_f32(src, lw.an_ptr, dst, d_model, eps);
+        } else {
+            memcpy(dst, src, static_cast<size_t>(d_model) * sizeof(float));
+        }
+    }
+
+    if (lw.q_ptr && lw.k_ptr && lw.v_ptr) {
+        quantize_batch_q8_K_transposed(sc.x_norm.data(), d_model, B, sc.q8_t.data(), nullptr);
+        const int total_qkv = q_dim + kv_dim + kv_dim;
+        #pragma omp parallel for schedule(static)
+        for (int row = 0; row < total_qkv; ++row) {
+            float out[B];
+            if (row < q_dim) {
+                dot_row_dispatch_q8k_t<B>(lw.q_ptr, lw.q_dt, row, sc.q8_t.data(), nb_model, out);
+                const float bias = lw.qb_ptr ? lw.qb_ptr[row] : 0.0f;
+                for (int i = 0; i < B; ++i) sc.q_batch[static_cast<size_t>(i) * q_dim + row] = out[i] + bias;
+            } else if (row < q_dim + kv_dim) {
+                const int kr = row - q_dim;
+                dot_row_dispatch_q8k_t<B>(lw.k_ptr, lw.k_dt, kr, sc.q8_t.data(), nb_model, out);
+                const float bias = lw.kb_ptr ? lw.kb_ptr[kr] : 0.0f;
+                for (int i = 0; i < B; ++i) sc.k_batch[static_cast<size_t>(i) * kv_dim + kr] = out[i] + bias;
+            } else {
+                const int vr = row - q_dim - kv_dim;
+                dot_row_dispatch_q8k_t<B>(lw.v_ptr, lw.v_dt, vr, sc.q8_t.data(), nb_model, out);
+                const float bias = lw.vb_ptr ? lw.vb_ptr[vr] : 0.0f;
+                for (int i = 0; i < B; ++i) sc.v_batch[static_cast<size_t>(i) * kv_dim + vr] = out[i] + bias;
+            }
+        }
+    }
+
+    // 2. Precomputed RoPE + KV Cache Update + GQA FlashAttention
+    for (int i = 0; i < B; ++i) {
+        const float* ct = cos_tile + static_cast<size_t>(i) * half_dim;
+        const float* st = sin_tile + static_cast<size_t>(i) * half_dim;
+        float* q_tok = sc.q_batch.data() + static_cast<size_t>(i) * q_dim;
+        float* k_tok = sc.k_batch.data() + static_cast<size_t>(i) * kv_dim;
+        float* v_tok = sc.v_batch.data() + static_cast<size_t>(i) * kv_dim;
+        for (int h = 0; h < n_heads; ++h) {
+            float* qh = q_tok + h * head_dim;
+            for (int d = 0; d < half_dim; ++d) {
+                const float x0 = qh[d], x1 = qh[d + half_dim];
+                qh[d] = x0 * ct[d] - x1 * st[d];
+                qh[d + half_dim] = x0 * st[d] + x1 * ct[d];
+            }
+        }
+        for (int h = 0; h < n_kv_heads; ++h) {
+            float* kh = k_tok + h * head_dim;
+            for (int d = 0; d < half_dim; ++d) {
+                const float x0 = kh[d], x1 = kh[d + half_dim];
+                kh[d] = x0 * ct[d] - x1 * st[d];
+                kh[d + half_dim] = x0 * st[d] + x1 * ct[d];
+            }
+        }
+        const int pos_i = tile_start_pos + i;
+        if (pos_i < max_ctx) {
+            memcpy(k_layer + static_cast<size_t>(pos_i) * kv_dim, k_tok, static_cast<size_t>(kv_dim) * sizeof(float));
+            memcpy(v_layer + static_cast<size_t>(pos_i) * kv_dim, v_tok, static_cast<size_t>(kv_dim) * sizeof(float));
+        }
+    }
+
+    const int kv_group_size = (n_kv_heads > 0) ? (n_heads / n_kv_heads) : 1;
+    const float attn_scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+    constexpr int TILE_SIZE = 64;
+    #pragma omp parallel for collapse(2) schedule(static)
+    for (int i = 0; i < B; ++i) {
+        for (int h = 0; h < n_heads; ++h) {
+            const int pos_i = tile_start_pos + i;
+            const int seq_len = (pos_i + 1 < max_ctx) ? (pos_i + 1) : max_ctx;
+            if (seq_len <= 0) continue;
+            const int kv_h = h / kv_group_size;
+            const float* q_h = sc.q_batch.data() + static_cast<size_t>(i) * q_dim + h * head_dim;
+            float* out_h = sc.attn_out.data() + static_cast<size_t>(i) * q_dim + h * head_dim;
+
+            float m_prev = -1e30f;
+            float l_prev = 0.0f;
+            for (int d = 0; d < head_dim; ++d) out_h[d] = 0.0f;
+            float tile_scores[TILE_SIZE];
+
+            for (int tile_start = 0; tile_start < seq_len; tile_start += TILE_SIZE) {
+                const int tile_end = (tile_start + TILE_SIZE < seq_len) ? (tile_start + TILE_SIZE) : seq_len;
+                const int cur_tile_len = tile_end - tile_start;
+                float m_tile = -1e30f;
+                for (int t = 0; t < cur_tile_len; ++t) {
+                    const int p = tile_start + t;
+                    const float* k_hp = k_layer + (static_cast<size_t>(p) * n_kv_heads + kv_h) * head_dim;
+                    float dot = 0.0f;
+                    #pragma omp simd reduction(+:dot)
+                    for (int d = 0; d < head_dim; ++d) dot += q_h[d] * k_hp[d];
+                    const float s = dot * attn_scale;
+                    tile_scores[t] = s;
+                    if (s > m_tile) m_tile = s;
+                }
+                const float m_new = (m_prev > m_tile) ? m_prev : m_tile;
+                const float alpha = (m_prev > -1e20f) ? std::exp(m_prev - m_new) : 0.0f;
+                l_prev *= alpha;
+                for (int d = 0; d < head_dim; ++d) out_h[d] *= alpha;
+                for (int t = 0; t < cur_tile_len; ++t) {
+                    const int p = tile_start + t;
+                    const float exp_val = std::exp(tile_scores[t] - m_new);
+                    l_prev += exp_val;
+                    const float* v_hp = v_layer + (static_cast<size_t>(p) * n_kv_heads + kv_h) * head_dim;
+                    #pragma omp simd
+                    for (int d = 0; d < head_dim; ++d) out_h[d] += exp_val * v_hp[d];
+                }
+                m_prev = m_new;
+            }
+            if (l_prev > 0.0f) {
+                const float inv_l = 1.0f / l_prev;
+                for (int d = 0; d < head_dim; ++d) out_h[d] *= inv_l;
+            }
+        }
+    }
+
+    // 3. Output Projection + Direct In-Place Residual Add
+    if (lw.ao_ptr) {
+        quantize_batch_q8_K_transposed(sc.attn_out.data(), q_dim, B, sc.q8_t.data(), nullptr);
+        #pragma omp parallel for schedule(static)
+        for (int row = 0; row < d_model; ++row) {
+            float out[B];
+            dot_row_dispatch_q8k_t<B>(lw.ao_ptr, lw.ao_dt, row, sc.q8_t.data(), nb_q, out);
+            for (int i = 0; i < B; ++i) {
+                x_tile[static_cast<size_t>(i) * d_model + row] += out[i];
+            }
+        }
+    }
+
+    // 4-6. FFN Block (Skipped cleanly when lw.active == 2 for Attn-Only BI pruning)
+    if (lw.active == 1) {
+        for (int i = 0; i < B; ++i) {
+            const float* src = x_tile + static_cast<size_t>(i) * d_model;
+            float* dst = sc.x_norm.data() + static_cast<size_t>(i) * d_model;
+            if (lw.fn_ptr) {
+                rms_norm_f32(src, lw.fn_ptr, dst, d_model, eps);
+            } else {
+                memcpy(dst, src, static_cast<size_t>(d_model) * sizeof(float));
+            }
+        }
+
+        // 5. Sequential DRAM-Streaming Gate -> Sparse Up + SwiGLU (Reuses 1 Q8_K quant)
+        if (lw.gate_ptr && lw.up_ptr) {
+            quantize_batch_q8_K_transposed(sc.x_norm.data(), d_model, B, sc.q8_t.data(), nullptr);
+            #pragma omp parallel for schedule(static)
+            for (int row = 0; row < d_ffn; ++row) {
+                float g[B];
+                dot_row_dispatch_q8k_t<B>(lw.gate_ptr, lw.gate_dt, row, sc.q8_t.data(), nb_model, g);
+                for (int i = 0; i < B; ++i) sc.gate_buf[static_cast<size_t>(i) * d_ffn + row] = g[i];
+            }
+            #pragma omp parallel for schedule(static)
+            for (int row = 0; row < d_ffn; ++row) {
+                float g[B];
+                float g_max = -1e30f;
+                for (int i = 0; i < B; ++i) {
+                    float gv = sc.gate_buf[static_cast<size_t>(i) * d_ffn + row];
+                    g[i] = gv;
+                    if (gv > g_max) g_max = gv;
+                }
+                if (g_max < gate_threshold) {
+                    for (int i = 0; i < B; ++i) sc.act_batch[static_cast<size_t>(i) * d_ffn + row] = 0.0f;
+                    continue;
+                }
+                float u[B];
+                dot_row_dispatch_q8k_t<B>(lw.up_ptr, lw.up_dt, row, sc.q8_t.data(), nb_model, u);
+                for (int i = 0; i < B; ++i) {
+                    if (g[i] < gate_threshold) {
+                        sc.act_batch[static_cast<size_t>(i) * d_ffn + row] = 0.0f;
+                    } else {
+                        const float silu = g[i] / (1.0f + std::exp(-g[i]));
+                        sc.act_batch[static_cast<size_t>(i) * d_ffn + row] = silu * u[i];
+                    }
+                }
+            }
+        }
+
+        // 6. Block-Sparse Down Projection + Direct In-Place Residual Add
+        if (lw.down_ptr) {
+            uint8_t* active_mask = (gate_threshold > -1e8f) ? sc.blk_active.data() : nullptr;
+            quantize_batch_q8_K_transposed(sc.act_batch.data(), d_ffn, B, sc.q8_t.data(), active_mask);
+            #pragma omp parallel for schedule(static)
+            for (int row = 0; row < d_model; ++row) {
+                float out[B];
+                dot_row_dispatch_q8k_t<B>(lw.down_ptr, lw.down_dt, row, sc.q8_t.data(), nb_ffn, out, active_mask);
+                for (int i = 0; i < B; ++i) {
+                    x_tile[static_cast<size_t>(i) * d_model + row] += out[i];
+                }
+            }
+        }
+    }
+}
+
+extern "C" {
+
+/**
+ * Unified Multi-Layer Causal Forward Pass (QKV + RoPE + KV Cache + GQA FlashAttn + Sparse FFN).
+ * Runs all active layers in ONE C++ call using pre-allocated persistent workspace and
+ * block-transposed Q8_K integer SIMD kernels, eliminating all Python/ctypes/malloc overhead.
+ */
+EXPORT_API void unified_forward_layers_avx2(
+    const LayerDescC* layers,
+    int num_layers,
+    float* __restrict__ x_batch,
+    float* __restrict__ k_cache,
+    float* __restrict__ v_cache,
+    int batch_size,
+    int start_pos,
+    int max_ctx,
+    int d_model,
+    int num_heads,
+    int num_kv_heads,
+    int head_dim,
+    int d_ffn,
+    float eps,
+    float freq_base,
+    float gate_threshold
+) {
+    if (!layers || num_layers <= 0 || batch_size <= 0) return;
+
+    static UnifiedScratch sc;
+    const int q_dim = num_heads * head_dim;
+    const int kv_dim = num_kv_heads * head_dim;
+    const int half_dim = head_dim / 2;
+    const int max_tile = (batch_size < 8) ? batch_size : 8;
+    sc.ensure(batch_size, max_tile, d_model, q_dim, kv_dim, d_ffn, half_dim);
+
+    // Precompute RoPE sin/cos tables ONCE across all 48 layers
+    float inv_freq[256];
+    for (int d = 0; d < half_dim; ++d) {
+        inv_freq[d] = std::pow(freq_base, -2.0f * static_cast<float>(d) / static_cast<float>(head_dim));
+    }
+    for (int i = 0; i < batch_size; ++i) {
+        const float pos_f = static_cast<float>(start_pos + i);
+        float* ct = sc.cos_tab.data() + static_cast<size_t>(i) * half_dim;
+        float* st = sc.sin_tab.data() + static_cast<size_t>(i) * half_dim;
+        for (int d = 0; d < half_dim; ++d) {
+            const float ang = pos_f * inv_freq[d];
+            ct[d] = std::cos(ang);
+            st[d] = std::sin(ang);
+        }
+    }
+
+    const size_t kv_layer_stride = static_cast<size_t>(max_ctx) * kv_dim;
+    for (int l = 0; l < num_layers; ++l) {
+        const LayerDescC& lw = layers[l];
+        if (!lw.active) continue;
+        float* k_layer = k_cache + static_cast<size_t>(l) * kv_layer_stride;
+        float* v_layer = v_cache + static_cast<size_t>(l) * kv_layer_stride;
+
+        for (int b_start = 0; b_start < batch_size; b_start += 8) {
+            const int cur_b = (b_start + 8 < batch_size) ? 8 : (batch_size - b_start);
+            float* x_tile = x_batch + static_cast<size_t>(b_start) * d_model;
+            const float* cos_tile = sc.cos_tab.data() + static_cast<size_t>(b_start) * half_dim;
+            const float* sin_tile = sc.sin_tab.data() + static_cast<size_t>(b_start) * half_dim;
+            const int tile_pos = start_pos + b_start;
+
+            switch (cur_b) {
+                case 1: unified_run_layer_tile<1>(lw, x_tile, k_layer, v_layer, cos_tile, sin_tile, tile_pos, max_ctx, d_model, num_heads, num_kv_heads, head_dim, d_ffn, eps, gate_threshold, sc); break;
+                case 2: unified_run_layer_tile<2>(lw, x_tile, k_layer, v_layer, cos_tile, sin_tile, tile_pos, max_ctx, d_model, num_heads, num_kv_heads, head_dim, d_ffn, eps, gate_threshold, sc); break;
+                case 3: unified_run_layer_tile<3>(lw, x_tile, k_layer, v_layer, cos_tile, sin_tile, tile_pos, max_ctx, d_model, num_heads, num_kv_heads, head_dim, d_ffn, eps, gate_threshold, sc); break;
+                case 4: unified_run_layer_tile<4>(lw, x_tile, k_layer, v_layer, cos_tile, sin_tile, tile_pos, max_ctx, d_model, num_heads, num_kv_heads, head_dim, d_ffn, eps, gate_threshold, sc); break;
+                case 5: unified_run_layer_tile<5>(lw, x_tile, k_layer, v_layer, cos_tile, sin_tile, tile_pos, max_ctx, d_model, num_heads, num_kv_heads, head_dim, d_ffn, eps, gate_threshold, sc); break;
+                case 6: unified_run_layer_tile<6>(lw, x_tile, k_layer, v_layer, cos_tile, sin_tile, tile_pos, max_ctx, d_model, num_heads, num_kv_heads, head_dim, d_ffn, eps, gate_threshold, sc); break;
+                case 7: unified_run_layer_tile<7>(lw, x_tile, k_layer, v_layer, cos_tile, sin_tile, tile_pos, max_ctx, d_model, num_heads, num_kv_heads, head_dim, d_ffn, eps, gate_threshold, sc); break;
+                case 8: unified_run_layer_tile<8>(lw, x_tile, k_layer, v_layer, cos_tile, sin_tile, tile_pos, max_ctx, d_model, num_heads, num_kv_heads, head_dim, d_ffn, eps, gate_threshold, sc); break;
+            }
+        }
     }
 }
 

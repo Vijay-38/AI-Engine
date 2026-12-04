@@ -39,7 +39,7 @@ from core.bitnet import (
     DTYPE_BITNET_T1_58,
     DTYPE_BITNET_BASE3,
 )
-from core.quantization import _get_native_gemv_lib
+from core.quantization import _get_native_gemv_lib, LayerDescC
 from core.gguf_parser import GGMLType
 
 # Magic & Version for MyAi Single-File Unified Model
@@ -638,6 +638,28 @@ class UnifiedForwardEngine:
             })
         self.sliding_mgr = None
 
+        # Prebuilt C descriptors for single-call unified_forward_layers_avx2
+        # Anchor early feature layers (0..5) and final LM-head alignment layers (45..47)
+        # first, then rank remaining middle layers by measured Block Influence (BI).
+        self._bi_layer_priority = (
+            0, 1, 2, 3, 4, 5, 47, 46, 45,
+            22, 15, 8, 21, 9, 13, 10, 6, 20, 19, 17, 16, 18, 23, 25,
+            14, 7, 37, 36, 30, 24, 12, 31, 33, 28, 26, 29, 34, 32,
+            40, 35, 27, 11, 44, 38, 39, 42, 41, 43,
+        )
+        self.active_layers = self.num_layers
+        self.gate_threshold = -1e9
+        self._layer_descs = (LayerDescC * self.num_layers)()
+        for l, lw in enumerate(self.layer_weights):
+            self._layer_descs[l] = LayerDescC(
+                lw["an_ptr"], lw["q_ptr"], lw["k_ptr"], lw["v_ptr"],
+                lw["qb_ptr"], lw["kb_ptr"], lw["vb_ptr"],
+                lw["ao_ptr"], lw["fn_ptr"], lw["gate_ptr"], lw["up_ptr"], lw["down_ptr"],
+                lw["q_dt"], lw["k_dt"], lw["v_dt"],
+                lw["ao_dt"], lw["gate_dt"], lw["up_dt"], lw["down_dt"],
+                1,
+            )
+
         # Prefix KV Cache Persistence (In-Memory + Compact FP16 Disk Cache)
         self._prefix_cache_dir = os.path.join(os.path.dirname(self.model.file_path), ".kv_prefix_cache")
         self._mem_prefix_tokens: List[int] = []
@@ -659,6 +681,41 @@ class UnifiedForwardEngine:
 
         from core.eagle_head import EagleMultiTokenHead
         self.eagle_head = EagleMultiTokenHead.try_load_default()
+
+    def set_active_profile(
+        self,
+        active_layers: Optional[int] = None,
+        gate_threshold: Optional[float] = None,
+        attn_always_on: bool = False,
+    ):
+        """
+        Configure BI-ranked active layer count (e.g. 20/24/48) and FFN SwiGLU gate threshold.
+        If attn_always_on=True, inactive FFN layers keep Self-Attention active (lw.active = 2).
+        """
+        self.attn_always_on = attn_always_on
+        inactive_val = 2 if attn_always_on else 0
+        if active_layers is None or active_layers >= self.num_layers:
+            self.active_layers = self.num_layers
+            for l in range(self.num_layers):
+                self._layer_descs[l].active = 1
+        else:
+            k = max(1, min(int(active_layers), self.num_layers))
+            self.active_layers = k
+            if self.num_layers == len(self._bi_layer_priority):
+                keep = set(self._bi_layer_priority[:k])
+            else:
+                keep = set(range(k))
+            for l in range(self.num_layers):
+                self._layer_descs[l].active = 1 if l in keep else inactive_val
+        if gate_threshold is not None:
+            self.gate_threshold = float(gate_threshold)
+
+    def _cache_model_tag(self) -> str:
+        base = os.path.basename(self.model.file_path)
+        if self.active_layers >= self.num_layers:
+            return base
+        mode_tag = "A" if getattr(self, "attn_always_on", False) else "L"
+        return f"{base}:{mode_tag}{self.active_layers}"
 
     def _longest_common_prefix(self, a: List[int], b: List[int], max_len: int) -> int:
         limit = min(len(a), len(b), max_len)
@@ -695,7 +752,7 @@ class UnifiedForwardEngine:
                     index_data = json.load(f)
                 best_file = None
                 disk_best_lcp = best_lcp
-                model_tag = os.path.basename(self.model.file_path)
+                model_tag = self._cache_model_tag()
                 for fname, meta in index_data.items():
                     if meta.get("model") != model_tag:
                         continue
@@ -756,7 +813,7 @@ class UnifiedForwardEngine:
 
         try:
             os.makedirs(self._prefix_cache_dir, exist_ok=True)
-            model_tag = os.path.basename(self.model.file_path)
+            model_tag = self._cache_model_tag()
             digest = hashlib.sha256(f"{model_tag}|{','.join(map(str, tokens))}".encode("utf-8")).hexdigest()[:16]
             fname = f"kv_{digest}.pt"
             pt_path = os.path.join(self._prefix_cache_dir, fname)
@@ -875,6 +932,30 @@ class UnifiedForwardEngine:
         """
         N = len(tokens)
         X = torch.empty(N, self.d_model, dtype=torch.float32)
+        for i, tok in enumerate(tokens):
+            embed_cache.lookup(tok, X[i].data_ptr())
+
+        if hasattr(self.lib, "unified_forward_layers_avx2"):
+            self.lib.unified_forward_layers_avx2(
+                self._layer_descs,
+                self.num_layers,
+                X.data_ptr(),
+                k_cache.data_ptr(),
+                v_cache.data_ptr(),
+                N,
+                start_pos,
+                max_ctx,
+                self.d_model,
+                self.num_heads,
+                self.num_kv_heads,
+                self.head_dim,
+                self.d_ffn,
+                ctypes.c_float(self.eps),
+                ctypes.c_float(self.freq_base),
+                ctypes.c_float(self.gate_threshold),
+            )
+            return X
+
         X_norm = torch.empty(N, self.d_model, dtype=torch.float32)
         Q_batch = torch.empty(N, self.num_heads * self.head_dim, dtype=torch.float32)
         K_batch = torch.empty(N, self.num_kv_heads * self.head_dim, dtype=torch.float32)
@@ -885,9 +966,6 @@ class UnifiedForwardEngine:
         Up_batch = torch.empty(N, self.d_ffn, dtype=torch.float32)
         Act_batch = torch.empty(N, self.d_ffn, dtype=torch.float32)
         Ffn_out = torch.empty(N, self.d_model, dtype=torch.float32)
-
-        for i, tok in enumerate(tokens):
-            embed_cache.lookup(tok, X[i].data_ptr())
 
         for l in range(self.num_layers):
             lw = self.layer_weights[l]
@@ -991,11 +1069,25 @@ class UnifiedForwardEngine:
         top_k: int = 40,
         tokenizer = None,
         eagle_bypass: float = 0.0,
+        fast_8tps: bool = False,
+        active_layers: Optional[int] = None,
+        gate_threshold: Optional[float] = None,
     ) -> Iterator[str]:
         """
         Executes pure C++ AVX2 SIMD inference streaming directly from the single-file .myai container.
         Multiplication-free BitNet Base-3 GEMVs with Strategy C Cold Masking and Strategy B Embedding Cache.
         """
+        if fast_8tps:
+            if gate_threshold is None:
+                gate_threshold = -1.5
+            if eagle_bypass <= 0.0:
+                eagle_bypass = 0.85
+        if active_layers is not None or gate_threshold is not None or fast_8tps:
+            self.set_active_profile(
+                active_layers=active_layers,
+                gate_threshold=gate_threshold,
+                attn_always_on=(active_layers is not None and active_layers < self.num_layers),
+            )
         if tokenizer is None:
             from core.tokenizer import get_tokenizer
             tokenizer = get_tokenizer()
@@ -1003,7 +1095,17 @@ class UnifiedForwardEngine:
         from core.usage_tiers import UsageTierEngine, TieredEmbeddingCache
         usage_engine = UsageTierEngine.get_instance()
         usage_bias, prompt_domain, _ = usage_engine.build_usage_bias_tensor(prompt, vocab_size=self.vocab_size)
-        cold_skip_mask = usage_engine.get_cold_skip_mask(vocab_size=self.vocab_size)
+        if fast_8tps:
+            cold_skip_mask = torch.ones(self.vocab_size, dtype=torch.uint8)
+            keep_ids = set(range(min(256, self.vocab_size)))
+            keep_ids.update(tid for tid in usage_engine.t1_core if 0 <= tid < self.vocab_size)
+            keep_ids.update(tid for tid in getattr(usage_engine, "learned_14b_set", ()) if 0 <= tid < self.vocab_size)
+            keep_ids.update(tid for tid in (151643, 151644, 151645) if tid < self.vocab_size)
+            if self.eagle_head is not None and getattr(self.eagle_head, "vocab_mapper", None) is not None:
+                keep_ids.update(tid for tid in self.eagle_head.vocab_mapper.idx_to_id if 0 <= tid < self.vocab_size)
+            cold_skip_mask[torch.tensor(sorted(keep_ids), dtype=torch.long)] = 0
+        else:
+            cold_skip_mask = usage_engine.get_cold_skip_mask(vocab_size=self.vocab_size)
         cold_skip_mask_ptr = cold_skip_mask.data_ptr()
 
         embed_cache = TieredEmbeddingCache(
@@ -1191,85 +1293,108 @@ class UnifiedForwardEngine:
 
         def forward_step(token_id: int, pos: int, compute_logits: bool = True):
             t_start_step = time.time()
-            # 1. Lookup embedding
-            embed_cache.lookup(token_id, x_ptr)
+            if pos < max_ctx and hasattr(self.lib, "unified_forward_layers_avx2"):
+                embed_cache.lookup(token_id, x_ptr)
+                self.lib.unified_forward_layers_avx2(
+                    self._layer_descs,
+                    self.num_layers,
+                    x_ptr,
+                    k_cache.data_ptr(),
+                    v_cache.data_ptr(),
+                    1,
+                    pos,
+                    max_ctx,
+                    self.d_model,
+                    self.num_heads,
+                    self.num_kv_heads,
+                    self.head_dim,
+                    self.d_ffn,
+                    ctypes.c_float(self.eps),
+                    ctypes.c_float(self.freq_base),
+                    ctypes.c_float(self.gate_threshold),
+                )
+            else:
+                # 1. Lookup embedding
+                embed_cache.lookup(token_id, x_ptr)
 
-            # 2. Direct In-Memory AVX2 Evaluation (Zero System Calls)
-            for l in range(self.num_layers):
-                lw = self.layer_weights[l]
-                # 2.1 Attention RMSNorm
-                if lw["an_ptr"]:
-                    self.lib.rms_norm_f32(x_ptr, lw["an_ptr"], x_norm_ptr, self.d_model, ctypes.c_float(self.eps))
+                # 2. Direct In-Memory AVX2 Evaluation (Zero System Calls)
+                for l in range(self.num_layers):
+                    if not self._layer_descs[l].active:
+                        continue
+                    lw = self.layer_weights[l]
+                    # 2.1 Attention RMSNorm
+                    if lw["an_ptr"]:
+                        self.lib.rms_norm_f32(x_ptr, lw["an_ptr"], x_norm_ptr, self.d_model, ctypes.c_float(self.eps))
 
-                # 2.2 Q, K, V GEMVs
-                if lw["q_ptr"] and lw["k_ptr"] and lw["v_ptr"]:
-                    _exec_gemv(lw["q_ptr"], x_norm_ptr, q_ptr, self.d_model, self.num_heads * self.head_dim, lw["q_dt"])
-                    _exec_gemv(lw["k_ptr"], x_norm_ptr, k_ptr, self.d_model, self.num_kv_heads * self.head_dim, lw["k_dt"])
-                    _exec_gemv(lw["v_ptr"], x_norm_ptr, v_ptr, self.d_model, self.num_kv_heads * self.head_dim, lw["v_dt"])
+                    # 2.2 Q, K, V GEMVs
+                    if lw["q_ptr"] and lw["k_ptr"] and lw["v_ptr"]:
+                        _exec_gemv(lw["q_ptr"], x_norm_ptr, q_ptr, self.d_model, self.num_heads * self.head_dim, lw["q_dt"])
+                        _exec_gemv(lw["k_ptr"], x_norm_ptr, k_ptr, self.d_model, self.num_kv_heads * self.head_dim, lw["k_dt"])
+                        _exec_gemv(lw["v_ptr"], x_norm_ptr, v_ptr, self.d_model, self.num_kv_heads * self.head_dim, lw["v_dt"])
 
-                    if lw["qb_ptr"]:
-                        self.lib.vec_add_f32(q_ptr, lw["qb_ptr"], self.num_heads * self.head_dim)
-                    if lw["kb_ptr"]:
-                        self.lib.vec_add_f32(k_ptr, lw["kb_ptr"], self.num_kv_heads * self.head_dim)
-                    if lw["vb_ptr"]:
-                        self.lib.vec_add_f32(v_ptr, lw["vb_ptr"], self.num_kv_heads * self.head_dim)
+                        if lw["qb_ptr"]:
+                            self.lib.vec_add_f32(q_ptr, lw["qb_ptr"], self.num_heads * self.head_dim)
+                        if lw["kb_ptr"]:
+                            self.lib.vec_add_f32(k_ptr, lw["kb_ptr"], self.num_kv_heads * self.head_dim)
+                        if lw["vb_ptr"]:
+                            self.lib.vec_add_f32(v_ptr, lw["vb_ptr"], self.num_kv_heads * self.head_dim)
 
-                # 2.3 RoPE
-                self.lib.rope_f32(q_ptr, k_ptr, self.num_heads, self.num_kv_heads, self.head_dim, pos, ctypes.c_float(self.freq_base))
+                    # 2.3 RoPE
+                    self.lib.rope_f32(q_ptr, k_ptr, self.num_heads, self.num_kv_heads, self.head_dim, pos, ctypes.c_float(self.freq_base))
 
-                # 2.4 KV Cache update
-                sink_tokens = 4
-                if pos < max_ctx:
-                    curr_pos_idx = pos
-                else:
-                    curr_pos_idx = sink_tokens + ((pos - sink_tokens) % (max_ctx - sink_tokens))
-
-                k_cache[l, curr_pos_idx].copy_(k_buf)
-                v_cache[l, curr_pos_idx].copy_(v_buf)
-
-                # 2.5 Attention
-                k_layer_ptr = k_cache[l].data_ptr()
-                v_layer_ptr = v_cache[l].data_ptr()
-                seq_len_active = min(pos + 1, max_ctx)
-                if hasattr(self.lib, "flash_attention_cpu_f32"):
-                    self.lib.flash_attention_cpu_f32(q_ptr, k_layer_ptr, v_layer_ptr, attn_out_ptr, self.num_heads, self.num_kv_heads, self.head_dim, seq_len_active)
-                else:
-                    self.lib.gqa_attention_f32(q_ptr, k_layer_ptr, v_layer_ptr, attn_out_ptr, self.num_heads, self.num_kv_heads, self.head_dim, seq_len_active)
-
-                # 2.6 Out proj + residual
-                if lw["ao_ptr"]:
-                    _exec_gemv(lw["ao_ptr"], attn_out_ptr, proj_out_ptr, self.num_heads * self.head_dim, self.d_model, lw["ao_dt"])
-                    self.lib.vec_add_f32(x_ptr, proj_out_ptr, self.d_model)
-
-                # 2.7 FFN RMSNorm
-                if lw["fn_ptr"]:
-                    self.lib.rms_norm_f32(x_ptr, lw["fn_ptr"], x_norm_ptr, self.d_model, ctypes.c_float(self.eps))
-
-                # 2.8 FFN Gate & Up (Fused Two-Sided Sparsity)
-                if lw["gate_ptr"] and lw["up_ptr"]:
-                    if hasattr(self.lib, "ggml_fused_gate_up_swiglu_q2_k_avx2") and lw["gate_dt"] == int(GGMLType.Q2_K) and lw["up_dt"] == int(GGMLType.Q2_K):
-                        self.lib.ggml_fused_gate_up_swiglu_q2_k_avx2(
-                            lw["gate_ptr"], lw["up_ptr"], x_norm_ptr, act_ptr,
-                            self.d_model, self.d_ffn, ctypes.c_float(-3.0)
-                        )
+                    # 2.4 KV Cache update
+                    sink_tokens = 4
+                    if pos < max_ctx:
+                        curr_pos_idx = pos
                     else:
-                        _exec_gemv(lw["gate_ptr"], x_norm_ptr, gate_ptr, self.d_model, self.d_ffn, lw["gate_dt"])
-                        if hasattr(self.lib, "build_gate_active_mask"):
-                            self.lib.build_gate_active_mask(gate_ptr, gate_mask_ptr, self.d_ffn, ctypes.c_float(-3.0))
-                            _exec_gemv_active(lw["up_ptr"], x_norm_ptr, up_ptr, self.d_model, self.d_ffn, lw["up_dt"], gate_mask_ptr)
+                        curr_pos_idx = sink_tokens + ((pos - sink_tokens) % (max_ctx - sink_tokens))
+
+                    k_cache[l, curr_pos_idx].copy_(k_buf)
+                    v_cache[l, curr_pos_idx].copy_(v_buf)
+
+                    # 2.5 Attention
+                    k_layer_ptr = k_cache[l].data_ptr()
+                    v_layer_ptr = v_cache[l].data_ptr()
+                    seq_len_active = min(pos + 1, max_ctx)
+                    if hasattr(self.lib, "flash_attention_cpu_f32"):
+                        self.lib.flash_attention_cpu_f32(q_ptr, k_layer_ptr, v_layer_ptr, attn_out_ptr, self.num_heads, self.num_kv_heads, self.head_dim, seq_len_active)
+                    else:
+                        self.lib.gqa_attention_f32(q_ptr, k_layer_ptr, v_layer_ptr, attn_out_ptr, self.num_heads, self.num_kv_heads, self.head_dim, seq_len_active)
+
+                    # 2.6 Out proj + residual
+                    if lw["ao_ptr"]:
+                        _exec_gemv(lw["ao_ptr"], attn_out_ptr, proj_out_ptr, self.num_heads * self.head_dim, self.d_model, lw["ao_dt"])
+                        self.lib.vec_add_f32(x_ptr, proj_out_ptr, self.d_model)
+
+                    # 2.7 FFN RMSNorm
+                    if lw["fn_ptr"]:
+                        self.lib.rms_norm_f32(x_ptr, lw["fn_ptr"], x_norm_ptr, self.d_model, ctypes.c_float(self.eps))
+
+                    # 2.8 FFN Gate & Up (Fused Two-Sided Sparsity)
+                    if lw["gate_ptr"] and lw["up_ptr"]:
+                        if hasattr(self.lib, "ggml_fused_gate_up_swiglu_q2_k_avx2") and lw["gate_dt"] == int(GGMLType.Q2_K) and lw["up_dt"] == int(GGMLType.Q2_K):
+                            self.lib.ggml_fused_gate_up_swiglu_q2_k_avx2(
+                                lw["gate_ptr"], lw["up_ptr"], x_norm_ptr, act_ptr,
+                                self.d_model, self.d_ffn, ctypes.c_float(-3.0)
+                            )
                         else:
-                            _exec_gemv(lw["up_ptr"], x_norm_ptr, up_ptr, self.d_model, self.d_ffn, lw["up_dt"])
-                        self.lib.swiglu_f32(gate_ptr, up_ptr, act_ptr, self.d_ffn)
+                            _exec_gemv(lw["gate_ptr"], x_norm_ptr, gate_ptr, self.d_model, self.d_ffn, lw["gate_dt"])
+                            if hasattr(self.lib, "build_gate_active_mask"):
+                                self.lib.build_gate_active_mask(gate_ptr, gate_mask_ptr, self.d_ffn, ctypes.c_float(-3.0))
+                                _exec_gemv_active(lw["up_ptr"], x_norm_ptr, up_ptr, self.d_model, self.d_ffn, lw["up_dt"], gate_mask_ptr)
+                            else:
+                                _exec_gemv(lw["up_ptr"], x_norm_ptr, up_ptr, self.d_model, self.d_ffn, lw["up_dt"])
+                            self.lib.swiglu_f32(gate_ptr, up_ptr, act_ptr, self.d_ffn)
 
-                # 2.9 FFN Down + residual (Hardware SIMD Dynamic Activation Sparsity)
-                if lw["down_ptr"]:
-                    if lw["down_dt"] == int(GGMLType.Q3_K) and hasattr(self.lib, "sparse_gemv_q3_k_avx2"):
-                        self.lib.sparse_gemv_q3_k_avx2(lw["down_ptr"], act_ptr, ffn_out_ptr, self.d_ffn, self.d_model, ctypes.c_float(1e-4))
-                    elif lw["down_dt"] == int(GGMLType.Q2_K) and hasattr(self.lib, "sparse_gemv_q2_k_avx2"):
-                        self.lib.sparse_gemv_q2_k_avx2(lw["down_ptr"], act_ptr, ffn_out_ptr, self.d_ffn, self.d_model, ctypes.c_float(1e-4))
-                    else:
-                        _exec_gemv(lw["down_ptr"], act_ptr, ffn_out_ptr, self.d_ffn, self.d_model, lw["down_dt"])
-                    self.lib.vec_add_f32(x_ptr, ffn_out_ptr, self.d_model)
+                    # 2.9 FFN Down + residual (Hardware SIMD Dynamic Activation Sparsity)
+                    if lw["down_ptr"]:
+                        if lw["down_dt"] == int(GGMLType.Q3_K) and hasattr(self.lib, "sparse_gemv_q3_k_avx2"):
+                            self.lib.sparse_gemv_q3_k_avx2(lw["down_ptr"], act_ptr, ffn_out_ptr, self.d_ffn, self.d_model, ctypes.c_float(1e-4))
+                        elif lw["down_dt"] == int(GGMLType.Q2_K) and hasattr(self.lib, "sparse_gemv_q2_k_avx2"):
+                            self.lib.sparse_gemv_q2_k_avx2(lw["down_ptr"], act_ptr, ffn_out_ptr, self.d_ffn, self.d_model, ctypes.c_float(1e-4))
+                        else:
+                            _exec_gemv(lw["down_ptr"], act_ptr, ffn_out_ptr, self.d_ffn, self.d_model, lw["down_dt"])
+                        self.lib.vec_add_f32(x_ptr, ffn_out_ptr, self.d_model)
             t_layers = time.time() - t_start_step
 
             if not compute_logits:
@@ -1449,108 +1574,116 @@ class UnifiedForwardEngine:
                 promote_token_upward(tok)
                 return [tok], 1, [tier_id]
 
-            # Allocate batch tensors (< 2 MB total, zero swap thrashing)
-            X = torch.empty(K, self.d_model, dtype=torch.float32)
-            X_norm = torch.empty(K, self.d_model, dtype=torch.float32)
-            Q_batch = torch.empty(K, self.num_heads * self.head_dim, dtype=torch.float32)
-            K_batch = torch.empty(K, self.num_kv_heads * self.head_dim, dtype=torch.float32)
-            V_batch = torch.empty(K, self.num_kv_heads * self.head_dim, dtype=torch.float32)
-            Attn_out = torch.empty(K, self.num_heads * self.head_dim, dtype=torch.float32)
-            Proj_out = torch.empty(K, self.d_model, dtype=torch.float32)
-            Gate_batch = torch.empty(K, self.d_ffn, dtype=torch.float32)
-            Up_batch = torch.empty(K, self.d_ffn, dtype=torch.float32)
-            Act_batch = torch.empty(K, self.d_ffn, dtype=torch.float32)
-            Ffn_out = torch.empty(K, self.d_model, dtype=torch.float32)
-
             branch_kv = None
-            if branch_mode:
-                branch_attempts[0] += 1
-                branch_kv = torch.empty(K, self.num_layers, 2, self.num_kv_heads * self.head_dim, dtype=torch.float32)
+            X_norm = Q_batch = K_batch = V_batch = Attn_out = Proj_out = Gate_batch = Up_batch = Act_batch = Ffn_out = None
+            if (not branch_mode) and (start_pos + K <= max_ctx) and hasattr(self.lib, "unified_forward_layers_avx2"):
+                X = self._run_causal_layers_batch(
+                    candidate_tokens, k_cache, v_cache, embed_cache, start_pos=start_pos, max_ctx=max_ctx
+                )
+            else:
+                # Allocate batch tensors (< 2 MB total, zero swap thrashing)
+                X = torch.empty(K, self.d_model, dtype=torch.float32)
+                X_norm = torch.empty(K, self.d_model, dtype=torch.float32)
+                Q_batch = torch.empty(K, self.num_heads * self.head_dim, dtype=torch.float32)
+                K_batch = torch.empty(K, self.num_kv_heads * self.head_dim, dtype=torch.float32)
+                V_batch = torch.empty(K, self.num_kv_heads * self.head_dim, dtype=torch.float32)
+                Attn_out = torch.empty(K, self.num_heads * self.head_dim, dtype=torch.float32)
+                Proj_out = torch.empty(K, self.d_model, dtype=torch.float32)
+                Gate_batch = torch.empty(K, self.d_ffn, dtype=torch.float32)
+                Up_batch = torch.empty(K, self.d_ffn, dtype=torch.float32)
+                Act_batch = torch.empty(K, self.d_ffn, dtype=torch.float32)
+                Ffn_out = torch.empty(K, self.d_model, dtype=torch.float32)
 
-            for i, tok in enumerate(candidate_tokens):
-                embed_cache.lookup(tok, X[i].data_ptr())
+                if branch_mode:
+                    branch_attempts[0] += 1
+                    branch_kv = torch.empty(K, self.num_layers, 2, self.num_kv_heads * self.head_dim, dtype=torch.float32)
 
-            # 2. Iterate layer by layer with Weight-Tiled Batch GEMM (Zero Map System Calls)
-            for l in range(self.num_layers):
-                lw = self.layer_weights[l]
-                k_layer_ptr = k_cache[l].data_ptr()
-                v_layer_ptr = v_cache[l].data_ptr()
+                for i, tok in enumerate(candidate_tokens):
+                    embed_cache.lookup(tok, X[i].data_ptr())
 
-                # 2.1 Attention RMSNorm
-                if lw["an_ptr"]:
-                    for i in range(K):
-                        self.lib.rms_norm_f32(X[i].data_ptr(), lw["an_ptr"], X_norm[i].data_ptr(), self.d_model, ctypes.c_float(self.eps))
+                # 2. Iterate layer by layer with Weight-Tiled Batch GEMM (Zero Map System Calls)
+                for l in range(self.num_layers):
+                    if not self._layer_descs[l].active:
+                        continue
+                    lw = self.layer_weights[l]
+                    k_layer_ptr = k_cache[l].data_ptr()
+                    v_layer_ptr = v_cache[l].data_ptr()
 
-                # 2.2 Weight-Tiled Batch GEMM: Q, K, V
-                if lw["q_ptr"] and lw["k_ptr"] and lw["v_ptr"]:
-                    _exec_gemm_batch(lw["q_ptr"], X_norm.data_ptr(), Q_batch.data_ptr(), self.d_model, self.num_heads * self.head_dim, lw["q_dt"], K)
-                    _exec_gemm_batch(lw["k_ptr"], X_norm.data_ptr(), K_batch.data_ptr(), self.d_model, self.num_kv_heads * self.head_dim, lw["k_dt"], K)
-                    _exec_gemm_batch(lw["v_ptr"], X_norm.data_ptr(), V_batch.data_ptr(), self.d_model, self.num_kv_heads * self.head_dim, lw["v_dt"], K)
-
-                # 2.3 RoPE, KV cache insertion & Causal Attention
-                for i in range(K):
-                    pos_i = start_pos if (branch_mode and i == 0) else ((start_pos + 1) if branch_mode else (start_pos + i))
-                    q_tok = Q_batch[i].data_ptr()
-                    k_tok = K_batch[i].data_ptr()
-                    v_tok = V_batch[i].data_ptr()
-                    if lw["qb_ptr"]: self.lib.vec_add_f32(q_tok, lw["qb_ptr"], self.num_heads * self.head_dim)
-                    if lw["kb_ptr"]: self.lib.vec_add_f32(k_tok, lw["kb_ptr"], self.num_kv_heads * self.head_dim)
-                    if lw["vb_ptr"]: self.lib.vec_add_f32(v_tok, lw["vb_ptr"], self.num_kv_heads * self.head_dim)
-
-                    self.lib.rope_f32(q_tok, k_tok, self.num_heads, self.num_kv_heads, self.head_dim, pos_i, ctypes.c_float(self.freq_base))
-
-                    if pos_i < max_ctx:
-                        curr_pos_idx = pos_i
-                    else:
-                        curr_pos_idx = 4 + ((pos_i - 4) % (max_ctx - 4))
-
-                    if branch_mode and i > 0 and branch_kv is not None:
-                        branch_kv[i, l, 0].copy_(K_batch[i])
-                        branch_kv[i, l, 1].copy_(V_batch[i])
-
-                    k_cache[l, curr_pos_idx].copy_(K_batch[i])
-                    v_cache[l, curr_pos_idx].copy_(V_batch[i])
-
-                    seq_len_active = min(pos_i + 1, max_ctx)
-                    if hasattr(self.lib, "flash_attention_cpu_f32"):
-                        self.lib.flash_attention_cpu_f32(q_tok, k_layer_ptr, v_layer_ptr, Attn_out[i].data_ptr(), self.num_heads, self.num_kv_heads, self.head_dim, seq_len_active)
-                    else:
-                        self.lib.gqa_attention_f32(q_tok, k_layer_ptr, v_layer_ptr, Attn_out[i].data_ptr(), self.num_heads, self.num_kv_heads, self.head_dim, seq_len_active)
-
-                # 2.4 Weight-Tiled Batch GEMM: Output Projection
-                if lw["ao_ptr"]:
-                    _exec_gemm_batch(lw["ao_ptr"], Attn_out.data_ptr(), Proj_out.data_ptr(), self.num_heads * self.head_dim, self.d_model, lw["ao_dt"], K)
-                    X.add_(Proj_out)
-
-                # 2.5 FFN RMSNorm
-                if lw["fn_ptr"]:
-                    for i in range(K):
-                        self.lib.rms_norm_f32(X[i].data_ptr(), lw["fn_ptr"], X_norm[i].data_ptr(), self.d_model, ctypes.c_float(self.eps))
-
-                # 2.6 Gate & Up & SwiGLU (True Weight-Tiled Batch GEMM for K > 1, Fused Sparse for K == 1)
-                if lw["gate_ptr"] and lw["up_ptr"]:
-                    if K == 1 and hasattr(self.lib, "ggml_fused_gate_up_swiglu_q2_k_avx2") and lw["gate_dt"] == int(GGMLType.Q2_K) and lw["up_dt"] == int(GGMLType.Q2_K):
-                        self.lib.ggml_fused_gate_up_swiglu_q2_k_avx2(
-                            lw["gate_ptr"], lw["up_ptr"], X_norm[0].data_ptr(), Act_batch[0].data_ptr(),
-                            self.d_model, self.d_ffn, ctypes.c_float(-3.0)
-                        )
-                    else:
-                        _exec_gemm_batch(lw["gate_ptr"], X_norm.data_ptr(), Gate_batch.data_ptr(), self.d_model, self.d_ffn, lw["gate_dt"], K)
-                        _exec_gemm_batch(lw["up_ptr"], X_norm.data_ptr(), Up_batch.data_ptr(), self.d_model, self.d_ffn, lw["up_dt"], K)
+                    # 2.1 Attention RMSNorm
+                    if lw["an_ptr"]:
                         for i in range(K):
-                            self.lib.swiglu_f32(Gate_batch[i].data_ptr(), Up_batch[i].data_ptr(), Act_batch[i].data_ptr(), self.d_ffn)
+                            self.lib.rms_norm_f32(X[i].data_ptr(), lw["an_ptr"], X_norm[i].data_ptr(), self.d_model, ctypes.c_float(self.eps))
 
-                # 2.7 FFN Down + residual (Weight-Tiled Batch GEMM for K > 1)
-                if lw["down_ptr"]:
-                    if K > 1:
-                        _exec_gemm_batch(lw["down_ptr"], Act_batch.data_ptr(), Ffn_out.data_ptr(), self.d_ffn, self.d_model, lw["down_dt"], K)
-                    elif lw["down_dt"] == int(GGMLType.Q2_K) and hasattr(self.lib, "sparse_gemv_q2_k_avx2"):
-                        self.lib.sparse_gemv_q2_k_avx2(lw["down_ptr"], Act_batch[0].data_ptr(), Ffn_out[0].data_ptr(), self.d_ffn, self.d_model, ctypes.c_float(1e-4))
-                    elif lw["down_dt"] == int(GGMLType.Q3_K) and hasattr(self.lib, "sparse_gemv_q3_k_avx2"):
-                        self.lib.sparse_gemv_q3_k_avx2(lw["down_ptr"], Act_batch[0].data_ptr(), Ffn_out[0].data_ptr(), self.d_ffn, self.d_model, ctypes.c_float(1e-4))
-                    else:
-                        _exec_gemm_batch(lw["down_ptr"], Act_batch.data_ptr(), Ffn_out.data_ptr(), self.d_ffn, self.d_model, lw["down_dt"], K)
-                    X.add_(Ffn_out)
+                    # 2.2 Weight-Tiled Batch GEMM: Q, K, V
+                    if lw["q_ptr"] and lw["k_ptr"] and lw["v_ptr"]:
+                        _exec_gemm_batch(lw["q_ptr"], X_norm.data_ptr(), Q_batch.data_ptr(), self.d_model, self.num_heads * self.head_dim, lw["q_dt"], K)
+                        _exec_gemm_batch(lw["k_ptr"], X_norm.data_ptr(), K_batch.data_ptr(), self.d_model, self.num_kv_heads * self.head_dim, lw["k_dt"], K)
+                        _exec_gemm_batch(lw["v_ptr"], X_norm.data_ptr(), V_batch.data_ptr(), self.d_model, self.num_kv_heads * self.head_dim, lw["v_dt"], K)
+
+                    # 2.3 RoPE, KV cache insertion & Causal Attention
+                    for i in range(K):
+                        pos_i = start_pos if (branch_mode and i == 0) else ((start_pos + 1) if branch_mode else (start_pos + i))
+                        q_tok = Q_batch[i].data_ptr()
+                        k_tok = K_batch[i].data_ptr()
+                        v_tok = V_batch[i].data_ptr()
+                        if lw["qb_ptr"]: self.lib.vec_add_f32(q_tok, lw["qb_ptr"], self.num_heads * self.head_dim)
+                        if lw["kb_ptr"]: self.lib.vec_add_f32(k_tok, lw["kb_ptr"], self.num_kv_heads * self.head_dim)
+                        if lw["vb_ptr"]: self.lib.vec_add_f32(v_tok, lw["vb_ptr"], self.num_kv_heads * self.head_dim)
+
+                        self.lib.rope_f32(q_tok, k_tok, self.num_heads, self.num_kv_heads, self.head_dim, pos_i, ctypes.c_float(self.freq_base))
+
+                        if pos_i < max_ctx:
+                            curr_pos_idx = pos_i
+                        else:
+                            curr_pos_idx = 4 + ((pos_i - 4) % (max_ctx - 4))
+
+                        if branch_mode and i > 0 and branch_kv is not None:
+                            branch_kv[i, l, 0].copy_(K_batch[i])
+                            branch_kv[i, l, 1].copy_(V_batch[i])
+
+                        k_cache[l, curr_pos_idx].copy_(K_batch[i])
+                        v_cache[l, curr_pos_idx].copy_(V_batch[i])
+
+                        seq_len_active = min(pos_i + 1, max_ctx)
+                        if hasattr(self.lib, "flash_attention_cpu_f32"):
+                            self.lib.flash_attention_cpu_f32(q_tok, k_layer_ptr, v_layer_ptr, Attn_out[i].data_ptr(), self.num_heads, self.num_kv_heads, self.head_dim, seq_len_active)
+                        else:
+                            self.lib.gqa_attention_f32(q_tok, k_layer_ptr, v_layer_ptr, Attn_out[i].data_ptr(), self.num_heads, self.num_kv_heads, self.head_dim, seq_len_active)
+
+                    # 2.4 Weight-Tiled Batch GEMM: Output Projection
+                    if lw["ao_ptr"]:
+                        _exec_gemm_batch(lw["ao_ptr"], Attn_out.data_ptr(), Proj_out.data_ptr(), self.num_heads * self.head_dim, self.d_model, lw["ao_dt"], K)
+                        X.add_(Proj_out)
+
+                    # 2.5 FFN RMSNorm
+                    if lw["fn_ptr"]:
+                        for i in range(K):
+                            self.lib.rms_norm_f32(X[i].data_ptr(), lw["fn_ptr"], X_norm[i].data_ptr(), self.d_model, ctypes.c_float(self.eps))
+
+                    # 2.6 Gate & Up & SwiGLU (True Weight-Tiled Batch GEMM for K > 1, Fused Sparse for K == 1)
+                    if lw["gate_ptr"] and lw["up_ptr"]:
+                        if K == 1 and hasattr(self.lib, "ggml_fused_gate_up_swiglu_q2_k_avx2") and lw["gate_dt"] == int(GGMLType.Q2_K) and lw["up_dt"] == int(GGMLType.Q2_K):
+                            self.lib.ggml_fused_gate_up_swiglu_q2_k_avx2(
+                                lw["gate_ptr"], lw["up_ptr"], X_norm[0].data_ptr(), Act_batch[0].data_ptr(),
+                                self.d_model, self.d_ffn, ctypes.c_float(-3.0)
+                            )
+                        else:
+                            _exec_gemm_batch(lw["gate_ptr"], X_norm.data_ptr(), Gate_batch.data_ptr(), self.d_model, self.d_ffn, lw["gate_dt"], K)
+                            _exec_gemm_batch(lw["up_ptr"], X_norm.data_ptr(), Up_batch.data_ptr(), self.d_model, self.d_ffn, lw["up_dt"], K)
+                            for i in range(K):
+                                self.lib.swiglu_f32(Gate_batch[i].data_ptr(), Up_batch[i].data_ptr(), Act_batch[i].data_ptr(), self.d_ffn)
+
+                    # 2.7 FFN Down + residual (Weight-Tiled Batch GEMM for K > 1)
+                    if lw["down_ptr"]:
+                        if K > 1:
+                            _exec_gemm_batch(lw["down_ptr"], Act_batch.data_ptr(), Ffn_out.data_ptr(), self.d_ffn, self.d_model, lw["down_dt"], K)
+                        elif lw["down_dt"] == int(GGMLType.Q2_K) and hasattr(self.lib, "sparse_gemv_q2_k_avx2"):
+                            self.lib.sparse_gemv_q2_k_avx2(lw["down_ptr"], Act_batch[0].data_ptr(), Ffn_out[0].data_ptr(), self.d_ffn, self.d_model, ctypes.c_float(1e-4))
+                        elif lw["down_dt"] == int(GGMLType.Q3_K) and hasattr(self.lib, "sparse_gemv_q3_k_avx2"):
+                            self.lib.sparse_gemv_q3_k_avx2(lw["down_ptr"], Act_batch[0].data_ptr(), Ffn_out[0].data_ptr(), self.d_ffn, self.d_model, ctypes.c_float(1e-4))
+                        else:
+                            _exec_gemm_batch(lw["down_ptr"], Act_batch.data_ptr(), Ffn_out.data_ptr(), self.d_ffn, self.d_model, lw["down_dt"], K)
+                        X.add_(Ffn_out)
 
             # 3. Authentic 14B Verification (Sequential or Multi-Branch)
             accepted_tokens: List[int] = []
@@ -1632,7 +1765,9 @@ class UnifiedForwardEngine:
                                 k_cache[l, r_pos].zero_()
                                 v_cache[l, r_pos].zero_()
 
-            del X, X_norm, Q_batch, K_batch, V_batch, Attn_out, Proj_out, Gate_batch, Up_batch, Act_batch, Ffn_out
+            del X
+            if X_norm is not None:
+                del X_norm, Q_batch, K_batch, V_batch, Attn_out, Proj_out, Gate_batch, Up_batch, Act_batch, Ffn_out
             if branch_kv is not None:
                 del branch_kv
             return accepted_tokens, len(accepted_tokens), accepted_tiers
@@ -1966,7 +2101,7 @@ class UnifiedForwardEngine:
                             break
                         bypass_preds.append((tid, b_prob))
 
-                    if bypass_preds:
+                    if len(bypass_preds) >= 2:
                         orig_next_tok = next_tok
                         start_pos = curr_pos
                         seq_b = [orig_next_tok] + [tid for tid, _ in bypass_preds]
@@ -2030,7 +2165,7 @@ class UnifiedForwardEngine:
             # Replenish multi-token draft queue: PLD -> EAGLE-14B Hidden Head -> Transition Chain
             if not draft_queue:
                 all_tokens = prompt_tokens + generated_token_ids
-                draft_queue = prompt_lookup_draft(all_tokens, max_draft=8)
+                draft_queue = prompt_lookup_draft(all_tokens, max_draft=6)
                 if not draft_queue and self.eagle_head is not None:
                     draft_queue = eagle_draft(last_accepted_h_norm, next_tok, max_draft=4)
                 if not draft_queue:
@@ -2038,7 +2173,7 @@ class UnifiedForwardEngine:
 
             using_branch_mode = False
             branch_cands: List[int] = []
-            k_draft = min(8, max_tokens - generated_count, len(draft_queue))
+            k_draft = min(7, max_tokens - generated_count, len(draft_queue))
 
             if k_draft > 0:
                 draft_pair_batch = draft_queue[:k_draft]
