@@ -612,11 +612,17 @@ def heal_pruned_student(
 
     dev0 = torch.device("cuda:0")
     dev1 = torch.device("cuda:1") if use_two_gpus else None
-    # Eagerly initialize GradScaler._scale / _growth_tracker so multi-GPU scaled losses unscale cleanly
-    _ = scaler.scale(torch.zeros((), device=dev0))
     best_loss = float("inf")
 
-    def _backward_rec(m_gpu, t_dev: torch.device, r: Dict[str, object], scale_val: float, div_val: float, metrics_out: List[Tuple[float, float, float]]) -> None:
+    def _backward_rec(
+        m_gpu,
+        t_dev: torch.device,
+        r: Dict[str, object],
+        scale_val: float,
+        div_val: float,
+        metrics_out: List[Tuple[float, float, float]],
+        use_scaler: bool = False,
+    ) -> None:
         full_ids = r["input_ids"].long().unsqueeze(0).to(t_dev, non_blocking=True)
         p_len = int(r["resp_start"])
         topk_ids = r["topk_ids"].long().to(t_dev, non_blocking=True)
@@ -640,11 +646,35 @@ def heal_pruned_student(
         cos_loss = (1.0 - F.cosine_similarity(h_s, h_teacher, dim=-1)).mean()
 
         total_l = kl_weight * kl_loss + ce_weight * ce_loss + hidden_weight * cos_loss
-        if t_dev == dev0:
+        if use_scaler:
             scaler.scale(total_l / div_val).backward()
         else:
             ((total_l / div_val) * scale_val).backward()
         metrics_out.append((float(kl_loss.item()), float(ce_loss.item()), float(cos_loss.item())))
+
+    def _step_optimizer() -> None:
+        if model_1 is not None and dev1 is not None:
+            with torch.no_grad():
+                for p0, p1 in zip(trainable_0, trainable_1):
+                    if p1.grad is not None:
+                        g1 = p1.grad.to(dev0)
+                        p0.grad = g1 if p0.grad is None else p0.grad.add_(g1)
+                        p1.grad = None
+        if getattr(scaler, "_scale", None) is not None:
+            scaler.unscale_(optimizer)
+            torch.nn.utils.clip_grad_norm_(trainable_0, 1.0)
+            scaler.step(optimizer)
+            scaler.update()
+        else:
+            torch.nn.utils.clip_grad_norm_(trainable_0, 1.0)
+            optimizer.step()
+        scheduler.step()
+        optimizer.zero_grad(set_to_none=True)
+        if model_1 is not None and dev1 is not None:
+            with torch.no_grad():
+                for p0, p1 in zip(trainable_0, trainable_1):
+                    p1.data.copy_(p0.data.to(dev1, non_blocking=True))
+            torch.cuda.synchronize(dev1)
 
     for ep in range(1, epochs + 1):
         model_0.train()
@@ -671,8 +701,8 @@ def heal_pruned_student(
                     if i + 1 < len(recs):
                         m0_l: List[Tuple[float, float, float]] = []
                         m1_l: List[Tuple[float, float, float]] = []
-                        t0 = threading.Thread(target=_backward_rec, args=(model_0, dev0, recs[i], scale_v, float(grad_accum * 2), m0_l))
-                        t1 = threading.Thread(target=_backward_rec, args=(model_1, dev1, recs[i + 1], scale_v, float(grad_accum * 2), m1_l))
+                        t0 = threading.Thread(target=_backward_rec, args=(model_0, dev0, recs[i], scale_v, float(grad_accum * 2), m0_l, True))
+                        t1 = threading.Thread(target=_backward_rec, args=(model_1, dev1, recs[i + 1], scale_v, float(grad_accum * 2), m1_l, False))
                         t0.start()
                         t1.start()
                         t0.join()
@@ -681,41 +711,21 @@ def heal_pruned_student(
                             ep_kl += kl_v; ep_ce += ce_v; ep_cos += co_v; ep_n += 1
                     else:
                         m0_l = []
-                        _backward_rec(model_0, dev0, recs[i], scale_v, float(grad_accum), m0_l)
+                        _backward_rec(model_0, dev0, recs[i], scale_v, float(grad_accum), m0_l, use_scaler=True)
                         for kl_v, ce_v, co_v in m0_l:
                             ep_kl += kl_v; ep_ce += ce_v; ep_cos += co_v; ep_n += 1
                     micro += 1
                     if micro % grad_accum == 0:
-                        with torch.no_grad():
-                            for p0, p1 in zip(trainable_0, trainable_1):
-                                if p1.grad is not None:
-                                    g1 = p1.grad.to(dev0)
-                                    p0.grad = g1 if p0.grad is None else p0.grad.add_(g1)
-                                    p1.grad = None
-                        scaler.unscale_(optimizer)
-                        torch.nn.utils.clip_grad_norm_(trainable_0, 1.0)
-                        scaler.step(optimizer)
-                        scaler.update()
-                        scheduler.step()
-                        optimizer.zero_grad(set_to_none=True)
-                        with torch.no_grad():
-                            for p0, p1 in zip(trainable_0, trainable_1):
-                                p1.data.copy_(p0.data.to(dev1, non_blocking=True))
-                        torch.cuda.synchronize(dev1)
+                        _step_optimizer()
             else:
                 for r in recs:
                     m0_l = []
-                    _backward_rec(model_0, dev0, r, float(scaler.get_scale()), float(grad_accum), m0_l)
+                    _backward_rec(model_0, dev0, r, 1.0, float(grad_accum), m0_l, use_scaler=True)
                     for kl_v, ce_v, co_v in m0_l:
                         ep_kl += kl_v; ep_ce += ce_v; ep_cos += co_v; ep_n += 1
                     micro += 1
                     if micro % grad_accum == 0:
-                        scaler.unscale_(optimizer)
-                        torch.nn.utils.clip_grad_norm_(trainable_0, 1.0)
-                        scaler.step(optimizer)
-                        scaler.update()
-                        scheduler.step()
-                        optimizer.zero_grad(set_to_none=True)
+                        _step_optimizer()
 
             if (s_idx + 1) % 10 == 0 or (s_idx + 1) == len(shuffled):
                 print(
@@ -726,24 +736,7 @@ def heal_pruned_student(
                 )
 
         if micro % grad_accum != 0:
-            if model_1 is not None and dev1 is not None:
-                with torch.no_grad():
-                    for p0, p1 in zip(trainable_0, trainable_1):
-                        if p1.grad is not None:
-                            g1 = p1.grad.to(dev0)
-                            p0.grad = g1 if p0.grad is None else p0.grad.add_(g1)
-                            p1.grad = None
-            scaler.unscale_(optimizer)
-            torch.nn.utils.clip_grad_norm_(trainable_0, 1.0)
-            scaler.step(optimizer)
-            scaler.update()
-            scheduler.step()
-            optimizer.zero_grad(set_to_none=True)
-            if model_1 is not None and dev1 is not None:
-                with torch.no_grad():
-                    for p0, p1 in zip(trainable_0, trainable_1):
-                        p1.data.copy_(p0.data.to(dev1, non_blocking=True))
-                torch.cuda.synchronize(dev1)
+            _step_optimizer()
 
         avg_loss = (kl_weight * ep_kl + ce_weight * ep_ce + hidden_weight * ep_cos) / max(ep_n, 1)
         if avg_loss < best_loss:
