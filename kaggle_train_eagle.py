@@ -23,8 +23,11 @@ import json
 import math
 import os
 import random
+import re
 import shutil
+import subprocess
 import sys
+import threading
 import time
 from typing import Dict, List, Optional, Set, Tuple
 
@@ -114,11 +117,11 @@ def sync_to_drive(drive_dir: Optional[str]) -> None:
         _copy_if_newer(src, dst)
 
 
-def load_hf_14b_gpu(model_id: str = "Qwen/Qwen2.5-Coder-14B-Instruct"):
+def load_hf_14b_gpu(model_id: str = "Qwen/Qwen2.5-Coder-14B-Instruct", device_map: object = "auto"):
     """Load Qwen2.5-Coder-14B-Instruct onto GPU (4-bit NF4 preferred on T4)."""
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
-    print(f"[GPU Init] Loading tokenizer & model: {model_id} ...", flush=True)
+    print(f"[GPU Init] Loading tokenizer & model: {model_id} (device_map={device_map}) ...", flush=True)
     tokenizer = AutoTokenizer.from_pretrained(model_id, trust_remote_code=True)
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token_id = tokenizer.eos_token_id
@@ -137,17 +140,17 @@ def load_hf_14b_gpu(model_id: str = "Qwen/Qwen2.5-Coder-14B-Instruct"):
         model = AutoModelForCausalLM.from_pretrained(
             model_id,
             quantization_config=bnb_cfg,
-            device_map="auto",
+            device_map=device_map,
             trust_remote_code=True,
         )
         use_4bit = True
         print("[GPU Init] Loaded 4-bit NF4 model on GPU cleanly.", flush=True)
     except Exception as exc:
-        print(f"[GPU Init] 4-bit unavailable ({exc}); loading FP16 with device_map='auto'...", flush=True)
+        print(f"[GPU Init] 4-bit unavailable ({exc}); loading FP16 with device_map={device_map}...", flush=True)
         model = AutoModelForCausalLM.from_pretrained(
             model_id,
             torch_dtype=torch.float16,
-            device_map="auto",
+            device_map=device_map,
             trust_remote_code=True,
         )
 
@@ -216,6 +219,16 @@ def migrate_legacy_states_if_needed(shards_dir: str) -> Set[int]:
     return done_seq_ids
 
 
+def _next_shard_index(shards_dir: str, prefix: str = "shard") -> int:
+    max_idx = -1
+    pat = re.compile(rf"^{re.escape(prefix)}_(\d+)\.pt$")
+    for sp in list_shard_files(shards_dir):
+        m = pat.match(os.path.basename(sp))
+        if m:
+            max_idx = max(max_idx, int(m.group(1)))
+    return max_idx + 1
+
+
 def _save_shard(
     shards_dir: str,
     shard_idx: int,
@@ -224,6 +237,7 @@ def _save_shard(
     seq_chunks: List[torch.Tensor],
     tidx_chunks: List[torch.Tensor],
     tprob_chunks: List[torch.Tensor],
+    prefix: str = "shard",
 ) -> int:
     if not h_chunks:
         return 0
@@ -233,7 +247,7 @@ def _save_shard(
     ti_cat = torch.cat(tidx_chunks, dim=0).to(torch.int32).cpu()
     tp_cat = torch.cat(tprob_chunks, dim=0).half().cpu()
 
-    shard_path = os.path.join(shards_dir, f"shard_{shard_idx:05d}.pt")
+    shard_path = os.path.join(shards_dir, f"{prefix}_{shard_idx:05d}.pt")
     tmp_path = shard_path + ".tmp"
     torch.save(
         {
@@ -260,8 +274,7 @@ def _process_gpu_subbatch(
     device: torch.device,
     eos_ids: List[int],
     append_corpus_record,
-    usage_engine,
-) -> Tuple[List[torch.Tensor], List[torch.Tensor], List[torch.Tensor], List[torch.Tensor], List[torch.Tensor], int]:
+) -> Tuple[List[torch.Tensor], List[torch.Tensor], List[torch.Tensor], List[torch.Tensor], List[torch.Tensor], List[int]]:
     """Generate 14B completions and extract aligned hidden states + top-16 teacher probs."""
     chat_texts = [
         f"<|im_start|>user\n{q}<|im_end|>\n<|im_start|>assistant\n" for _, _, q in batch
@@ -287,7 +300,7 @@ def _process_gpu_subbatch(
     s_out: List[torch.Tensor] = []
     ti_out: List[torch.Tensor] = []
     tp_out: List[torch.Tensor] = []
-    batch_toks = 0
+    all_resp_tokens: List[int] = []
 
     for b_i, (q_idx, cat, question) in enumerate(batch):
         real_prompt_mask = attention_mask[b_i].bool()
@@ -302,9 +315,8 @@ def _process_gpu_subbatch(
         if not resp_ids:
             continue
 
-        batch_toks += len(resp_ids)
+        all_resp_tokens.extend(resp_ids)
         append_corpus_record(q_idx, cat, question, resp_ids)
-        usage_engine.record_14b_tokens(resp_ids)
 
         if len(resp_ids) <= horizon + 2:
             continue
@@ -347,7 +359,7 @@ def _process_gpu_subbatch(
         tp_out.append(step_t_probs)
 
     del gen_out, input_ids, attention_mask
-    return h_out, w_out, s_out, ti_out, tp_out, batch_toks
+    return h_out, w_out, s_out, ti_out, tp_out, all_resp_tokens
 
 
 @torch.no_grad()
@@ -361,11 +373,34 @@ def collect_and_extract_gpu(
     horizon: int = 4,
     gen_batch_size: int = 8,
     checkpoint_every_batches: int = 20,
-) -> None:
+    worker_id: int = -1,
+) -> List[int]:
     """Generate authentic 14B traces and write System-RAM-safe sharded states."""
     from profile_14b_vocab import append_corpus_record
 
-    usage_engine = UsageTierEngine.get_instance()
+    shard_prefix = f"shard_w{worker_id}" if worker_id >= 0 else "shard"
+    worker_corpus = (
+        os.path.join(os.path.dirname(CORPUS_14B_FILE), f"corpus_14b_w{worker_id}.jsonl")
+        if worker_id >= 0
+        else None
+    )
+
+    def _write_corpus(q_idx: int, cat: str, question: str, resp_ids: List[int]) -> None:
+        if worker_corpus is None:
+            append_corpus_record(q_idx, cat, question, resp_ids)
+        else:
+            os.makedirs(os.path.dirname(worker_corpus), exist_ok=True)
+            with open(worker_corpus, "a", encoding="utf-8") as cf:
+                cf.write(json.dumps({
+                    "index": int(q_idx),
+                    "category": cat,
+                    "prompt": question,
+                    "token_ids": [int(t) for t in resp_ids],
+                }) + "\n")
+
+    usage_engine = UsageTierEngine.get_instance() if worker_id < 0 else None
+    seen_vocab_set: Set[int] = set(usage_engine.learned_14b_counts.keys()) if usage_engine else set()
+
     device = next(model.parameters()).device
     tokenizer.padding_side = "left"
     eos_ids = [tid for tid in (tokenizer.eos_token_id, 151645, 151643) if tid is not None]
@@ -376,7 +411,7 @@ def collect_and_extract_gpu(
         verify_postnorm_alignment(model, sample_t)
 
     existing_shards = list_shard_files(shards_dir)
-    next_shard_idx = len(existing_shards)
+    next_shard_idx = _next_shard_index(shards_dir, prefix=shard_prefix)
     total_saved_states = 0
     for sp in existing_shards:
         try:
@@ -392,6 +427,8 @@ def collect_and_extract_gpu(
     seq_chunks: List[torch.Tensor] = []
     tidx_chunks: List[torch.Tensor] = []
     tprob_chunks: List[torch.Tensor] = []
+    buffered_resp_tokens: List[int] = []
+    all_worker_tokens: List[int] = []
 
     t_all = time.perf_counter()
     total_seqs = len(prompts)
@@ -402,25 +439,23 @@ def collect_and_extract_gpu(
         batch = prompts[b_start : b_start + gen_batch_size]
         t_g0 = time.perf_counter()
         try:
-            bh, bw, bs, bti, btp, batch_toks = _process_gpu_subbatch(
-                model, tokenizer, batch, max_new_tokens, horizon, device, eos_ids,
-                append_corpus_record, usage_engine,
+            bh, bw, bs, bti, btp, batch_resp_toks = _process_gpu_subbatch(
+                model, tokenizer, batch, max_new_tokens, horizon, device, eos_ids, _write_corpus,
             )
         except torch.cuda.OutOfMemoryError:
             print(f"[GPU OOM Guard] Batch size {len(batch)} hit VRAM limit; retrying 1-by-1...", flush=True)
             torch.cuda.empty_cache()
-            bh, bw, bs, bti, btp, batch_toks = [], [], [], [], [], 0
+            bh, bw, bs, bti, btp, batch_resp_toks = [], [], [], [], [], []
             for item in batch:
                 sh, sw, ss, sti, stp, st = _process_gpu_subbatch(
-                    model, tokenizer, [item], max_new_tokens, horizon, device, eos_ids,
-                    append_corpus_record, usage_engine,
+                    model, tokenizer, [item], max_new_tokens, horizon, device, eos_ids, _write_corpus,
                 )
                 bh.extend(sh)
                 bw.extend(sw)
                 bs.extend(ss)
                 bti.extend(sti)
                 btp.extend(stp)
-                batch_toks += st
+                batch_resp_toks.extend(st)
 
         gen_elapsed = max(time.perf_counter() - t_g0, 1e-6)
         h_chunks.extend(bh)
@@ -428,22 +463,30 @@ def collect_and_extract_gpu(
         seq_chunks.extend(bs)
         tidx_chunks.extend(bti)
         tprob_chunks.extend(btp)
+        buffered_resp_tokens.extend(batch_resp_toks)
+        if worker_id >= 0:
+            all_worker_tokens.extend(batch_resp_toks)
+        seen_vocab_set.update(batch_resp_toks)
 
         done_count += len(batch)
         batch_counter += 1
         elapsed_all = time.perf_counter() - t_all
-        tok_s = batch_toks / gen_elapsed
+        tok_s = len(batch_resp_toks) / gen_elapsed
         eta_sec = (elapsed_all / max(done_count, 1)) * (total_seqs - done_count)
         buffered_states = sum(x.size(0) for x in h_chunks)
+        tag = f"GPU-{worker_id}" if worker_id >= 0 else "GPU"
         print(
-            f"[GPU {done_count:>4}/{total_seqs}] batch_gen={batch_toks:>4} toks ({tok_s:5.1f} tok/s) | "
-            f"states={total_saved_states + buffered_states:,} | unique_14b_vocab={len(usage_engine.learned_14b_counts):,} | "
+            f"[{tag} {done_count:>4}/{total_seqs}] batch_gen={len(batch_resp_toks):>4} toks ({tok_s:5.1f} tok/s) | "
+            f"states={total_saved_states + buffered_states:,} | unique_14b_vocab={len(seen_vocab_set):,} | "
             f"ETA {int(eta_sec // 60)}m{int(eta_sec % 60):02d}s",
             flush=True,
         )
 
         if batch_counter % checkpoint_every_batches == 0 and h_chunks:
-            n_flushed = _save_shard(shards_dir, next_shard_idx, h_chunks, win_chunks, seq_chunks, tidx_chunks, tprob_chunks)
+            n_flushed = _save_shard(
+                shards_dir, next_shard_idx, h_chunks, win_chunks, seq_chunks, tidx_chunks, tprob_chunks,
+                prefix=shard_prefix,
+            )
             total_saved_states += n_flushed
             next_shard_idx += 1
             h_chunks.clear()
@@ -451,19 +494,29 @@ def collect_and_extract_gpu(
             seq_chunks.clear()
             tidx_chunks.clear()
             tprob_chunks.clear()
+            if usage_engine is not None and buffered_resp_tokens:
+                usage_engine.record_14b_tokens(buffered_resp_tokens)
+                buffered_resp_tokens.clear()
             sync_to_drive(drive_dir)
 
     if h_chunks:
-        n_flushed = _save_shard(shards_dir, next_shard_idx, h_chunks, win_chunks, seq_chunks, tidx_chunks, tprob_chunks)
+        n_flushed = _save_shard(
+            shards_dir, next_shard_idx, h_chunks, win_chunks, seq_chunks, tidx_chunks, tprob_chunks,
+            prefix=shard_prefix,
+        )
         total_saved_states += n_flushed
         h_chunks.clear()
         win_chunks.clear()
         seq_chunks.clear()
         tidx_chunks.clear()
         tprob_chunks.clear()
-        sync_to_drive(drive_dir)
+    if usage_engine is not None and buffered_resp_tokens:
+        usage_engine.record_14b_tokens(buffered_resp_tokens)
+        buffered_resp_tokens.clear()
+    sync_to_drive(drive_dir)
 
-    print(f"[GPU Extract] Total sharded states available: {total_saved_states:,} -> {shards_dir}", flush=True)
+    print(f"[{shard_prefix}] Total sharded states available: {total_saved_states:,} -> {shards_dir}", flush=True)
+    return all_worker_tokens
 
 
 def load_sharded_dataset(shards_dir: str, max_vocab: int = 24000, horizon: int = 4):
@@ -773,6 +826,99 @@ def train_eagle_v2_on_gpu(
     return best_metrics
 
 
+def _launch_dual_gpu_workers(args, pending: List[Tuple[int, str, str]], shards_dir: str) -> None:
+    """
+    Pre-cache HF weights once, then extract across 2 independent GPU worker processes
+    (CUDA_VISIBLE_DEVICES=0 and CUDA_VISIBLE_DEVICES=1) for ~2x extraction speed.
+    """
+    try:
+        from huggingface_hub import snapshot_download
+        print(f"[Dual-GPU] Ensuring model snapshot is cached before spawning 2 workers: {args.model_id}", flush=True)
+        snapshot_download(repo_id=args.model_id)
+    except Exception as exc:
+        print(f"[Dual-GPU] snapshot_download skipped ({exc}); workers will load from cache.", flush=True)
+
+    pending_file = os.path.join(shards_dir, "pending_prompts.json")
+    with open(pending_file, "w", encoding="utf-8") as f:
+        json.dump(pending, f)
+
+    n_workers = min(2, max(1, torch.cuda.device_count()))
+    procs: List[Tuple[int, subprocess.Popen]] = []
+    threads: List[threading.Thread] = []
+
+    def _stream_pipe(wid: int, pipe) -> None:
+        for line in iter(pipe.readline, ""):
+            if line:
+                print(line.rstrip(), flush=True)
+        pipe.close()
+
+    script_path = os.path.abspath(__file__)
+    for wid in range(n_workers):
+        env = os.environ.copy()
+        env["CUDA_VISIBLE_DEVICES"] = str(wid)
+        env["PYTHONUNBUFFERED"] = "1"
+        cmd = [
+            sys.executable,
+            script_path,
+            "--model-id", args.model_id,
+            "--dataset", args.dataset,
+            "--max-tokens", str(args.max_tokens),
+            "--gen-batch-size", str(args.gen_batch_size),
+            "--states-dir", shards_dir,
+            "--prompts-file", pending_file,
+            "--worker-id", str(wid),
+            "--num-workers", str(n_workers),
+            "--extract-only",
+        ]
+        p = subprocess.Popen(
+            cmd,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+        )
+        procs.append((wid, p))
+        t = threading.Thread(target=_stream_pipe, args=(wid, p.stdout), daemon=True)
+        t.start()
+        threads.append(t)
+
+    failed = False
+    for wid, p in procs:
+        rc = p.wait()
+        if rc != 0:
+            print(f"[Dual-GPU] Worker {wid} exited with code {rc}", flush=True)
+            failed = True
+    for t in threads:
+        t.join(timeout=5.0)
+    if failed:
+        raise RuntimeError("One or more dual-GPU extraction workers failed.")
+
+    # Merge per-worker corpus files and update learned_14b_common.json once
+    all_toks: List[int] = []
+    os.makedirs(os.path.dirname(CORPUS_14B_FILE), exist_ok=True)
+    for wid in range(n_workers):
+        wc_path = os.path.join(os.path.dirname(CORPUS_14B_FILE), f"corpus_14b_w{wid}.jsonl")
+        if os.path.isfile(wc_path):
+            with open(wc_path, "r", encoding="utf-8") as rf, open(CORPUS_14B_FILE, "a", encoding="utf-8") as wf:
+                for line in rf:
+                    line_s = line.strip()
+                    if not line_s:
+                        continue
+                    wf.write(line_s + "\n")
+                    try:
+                        rec = json.loads(line_s)
+                        all_toks.extend(int(t) for t in rec.get("token_ids", []))
+                    except Exception:
+                        pass
+            os.remove(wc_path)
+
+    if all_toks:
+        UsageTierEngine.get_instance().record_14b_tokens(all_toks)
+    if os.path.isfile(pending_file):
+        os.remove(pending_file)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Colab/Kaggle GPU EAGLE-V2 Collector & Trainer")
     parser.add_argument("--model-id", type=str, default="Qwen/Qwen2.5-Coder-14B-Instruct")
@@ -792,7 +938,12 @@ def main() -> int:
     parser.add_argument("--feat-weight", type=float, default=0.25)
     parser.add_argument("--drive-dir", type=str, default=None, help="Optional Google Drive folder for auto-resume")
     parser.add_argument("--states-dir", type=str, default=None, help="Override shard cache directory")
+    parser.add_argument("--dual-gpu", action="store_true", help="Run 2 parallel GPU workers on Kaggle T4 x2")
     parser.add_argument("--train-only", action="store_true", help="Skip 14B collection and train on existing shards")
+    parser.add_argument("--worker-id", type=int, default=-1, help=argparse.SUPPRESS)
+    parser.add_argument("--num-workers", type=int, default=1, help=argparse.SUPPRESS)
+    parser.add_argument("--prompts-file", type=str, default=None, help=argparse.SUPPRESS)
+    parser.add_argument("--extract-only", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
 
     if not torch.cuda.is_available():
@@ -800,22 +951,31 @@ def main() -> int:
         return 1
 
     drive_dir, shards_dir = resolve_persistence_dirs(args.drive_dir, args.states_dir)
-    sync_from_drive(drive_dir)
-    if drive_dir:
-        print(f"[Drive Sync] Active persistence directory: {drive_dir}", flush=True)
+    if args.worker_id < 0:
+        sync_from_drive(drive_dir)
+        if drive_dir:
+            print(f"[Drive Sync] Active persistence directory: {drive_dir}", flush=True)
 
     done_shard_indices = migrate_legacy_states_if_needed(shards_dir)
 
-    download_public_dataset(args.dataset)
-    with open(INTERNET_PROMPTS_FILE, "r", encoding="utf-8") as f:
-        raw_ext = json.load(f)
-
-    existing = load_corpus_records()
-    done_prompts: Set[str] = {str(r.get("prompt", "")) for r in existing if r.get("prompt")}
-    done_indices: Set[int] = {int(r["index"]) for r in existing if "index" in r} | done_shard_indices
-
     pending: List[Tuple[int, str, str]] = []
-    if not args.train_only:
+    if args.prompts_file and os.path.isfile(args.prompts_file):
+        with open(args.prompts_file, "r", encoding="utf-8") as f:
+            raw_p = json.load(f)
+        all_p = [(int(r[0]), str(r[1]), str(r[2])) for r in raw_p]
+        if args.worker_id >= 0 and args.num_workers > 1:
+            pending = [p for p in all_p[args.worker_id :: args.num_workers] if p[0] not in done_shard_indices]
+        else:
+            pending = [p for p in all_p if p[0] not in done_shard_indices]
+    elif not args.train_only:
+        download_public_dataset(args.dataset)
+        with open(INTERNET_PROMPTS_FILE, "r", encoding="utf-8") as f:
+            raw_ext = json.load(f)
+
+        existing = load_corpus_records()
+        done_prompts: Set[str] = {str(r.get("prompt", "")) for r in existing if r.get("prompt")}
+        done_indices: Set[int] = {int(r["index"]) for r in existing if "index" in r} | done_shard_indices
+
         next_idx = max(done_indices | {99999}) + 1
         for cat, q in raw_ext:
             q_str = str(q)
@@ -826,6 +986,15 @@ def main() -> int:
             if len(pending) >= args.num_prompts:
                 break
 
+    if args.dual_gpu and args.worker_id < 0 and pending:
+        if torch.cuda.device_count() >= 2:
+            print(f"[Dual-GPU] Launching 2 parallel T4 workers for {len(pending):,} prompts...", flush=True)
+            _launch_dual_gpu_workers(args, pending, shards_dir)
+            sync_to_drive(drive_dir)
+            pending = []
+        else:
+            print("[Dual-GPU] Fewer than 2 GPUs detected; running single-GPU mode.", flush=True)
+
     svd_warmstart_path: Optional[str] = None
     svd_drive_file = os.path.join(drive_dir, "svd_warmstart.pt") if drive_dir else None
     svd_local_file = os.path.join(shards_dir, "svd_warmstart.pt")
@@ -833,19 +1002,25 @@ def main() -> int:
         _copy_if_newer(svd_drive_file, svd_local_file)
 
     # Load 14B if collecting prompts OR to compute lightweight SVD warm-start cache on GPU
-    if pending or (not args.train_only and not os.path.isfile(svd_local_file)):
-        model_14b, tok_14b, _ = load_hf_14b_gpu(args.model_id)
+    if pending or (not args.train_only and not args.extract_only and not os.path.isfile(svd_local_file)):
+        dev_map = {"": 0} if (args.worker_id >= 0 or torch.cuda.device_count() == 1) else "auto"
+        model_14b, tok_14b, _ = load_hf_14b_gpu(args.model_id, device_map=dev_map)
         if pending:
             collect_and_extract_gpu(
                 model_14b,
                 tok_14b,
                 pending,
                 shards_dir=shards_dir,
-                drive_dir=drive_dir,
+                drive_dir=drive_dir if args.worker_id < 0 else None,
                 max_new_tokens=args.max_tokens,
                 horizon=4,
                 gen_batch_size=args.gen_batch_size,
+                worker_id=args.worker_id,
             )
+        if args.extract_only:
+            del model_14b
+            torch.cuda.empty_cache()
+            return 0
         try:
             svd_warmstart_path = build_and_save_svd_warmstart(
                 model_14b,
@@ -864,6 +1039,9 @@ def main() -> int:
         torch.cuda.empty_cache()
     elif os.path.isfile(svd_local_file):
         svd_warmstart_path = svd_local_file
+
+    if args.extract_only:
+        return 0
 
     train_eagle_v2_on_gpu(
         shards_dir=shards_dir,
