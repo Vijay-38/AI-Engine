@@ -612,6 +612,8 @@ def heal_pruned_student(
 
     dev0 = torch.device("cuda:0")
     dev1 = torch.device("cuda:1") if use_two_gpus else None
+    # Eagerly initialize GradScaler._scale / _growth_tracker so multi-GPU scaled losses unscale cleanly
+    _ = scaler.scale(torch.zeros((), device=dev0))
     best_loss = float("inf")
 
     def _backward_rec(m_gpu, t_dev: torch.device, r: Dict[str, object], scale_val: float, div_val: float, metrics_out: List[Tuple[float, float, float]]) -> None:
@@ -638,7 +640,10 @@ def heal_pruned_student(
         cos_loss = (1.0 - F.cosine_similarity(h_s, h_teacher, dim=-1)).mean()
 
         total_l = kl_weight * kl_loss + ce_weight * ce_loss + hidden_weight * cos_loss
-        ((total_l / div_val) * scale_val).backward()
+        if t_dev == dev0:
+            scaler.scale(total_l / div_val).backward()
+        else:
+            ((total_l / div_val) * scale_val).backward()
         metrics_out.append((float(kl_loss.item()), float(ce_loss.item()), float(cos_loss.item())))
 
     for ep in range(1, epochs + 1):
