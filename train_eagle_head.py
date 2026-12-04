@@ -498,11 +498,18 @@ def train_eagle_model(
 
 
 @torch.no_grad()
-def evaluate_eagle(model: EagleMultiTokenHead, h_val: torch.Tensor, w_val: torch.Tensor) -> Dict[str, float]:
+def evaluate_eagle(
+    model: EagleMultiTokenHead,
+    h_val: torch.Tensor,
+    w_val: torch.Tensor,
+    ctx_val: Optional[torch.Tensor] = None,
+) -> Dict[str, float]:
     """Evaluate next-token accuracy & consecutive multi-step draft acceptance on validation states."""
     model.eval()
     hb = h_val.float()
-    logits_list = model.forward_unrolled(hb, w_val, scheduled_sample_prob=0.0)
+    logits_list = model.forward_unrolled(
+        hb, w_val, scheduled_sample_prob=0.0, ctx_tokens=ctx_val
+    )
     # Step 1 top-1 and top-2 accuracy (on valid non-zero targets)
     tgt1 = w_val[:, 1]
     valid1 = tgt1 > 0
@@ -523,17 +530,20 @@ def evaluate_eagle(model: EagleMultiTokenHead, h_val: torch.Tensor, w_val: torch
     # True autoregressive greedy consecutive acceptance (prefix match across H=4)
     state = model.init_state(hb)
     curr_in = w_val[:, 0]
+    ctx_win = ctx_val
     still_matching = torch.ones(hb.size(0), dtype=torch.bool, device=hb.device)
     accepted_sum = torch.zeros(hb.size(0), dtype=torch.float32, device=hb.device)
     horizon = w_val.size(1) - 1
     for k in range(horizon):
-        state, step_logits = model.step(state, curr_in)
+        state, step_logits = model.step(state, curr_in, ctx_window=ctx_win)
         step_logits[:, 0] = -1e9
         pred = step_logits.argmax(dim=-1)
         matched = (pred == w_val[:, k + 1]) & (w_val[:, k + 1] > 0)
         still_matching = still_matching & matched
         accepted_sum += still_matching.float()
         curr_in = pred
+        if ctx_win is not None:
+            ctx_win = torch.cat([ctx_win[:, 1:], curr_in.unsqueeze(1)], dim=1)
 
     return {
         "val_loss": round(val_loss, 4),

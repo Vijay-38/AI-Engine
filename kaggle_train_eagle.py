@@ -637,24 +637,38 @@ def train_eagle_v2_on_gpu(
     svd_warmstart_path: Optional[str] = None,
     epochs: int = 30,
     batch_size: int = 256,
-    lr: float = 5e-4,
+    lr: float = 4e-4,
     d_draft: int = 768,
     num_blocks: int = 3,
     max_vocab: int = 24000,
     dropout: float = 0.20,
-    weight_decay: float = 0.05,
+    weight_decay: float = 0.08,
     kl_weight: float = 0.5,
     feat_weight: float = 0.25,
-    h_noise: float = 0.08,
-    svd_lr_mult: float = 0.25,
+    use_ctx_attn: bool = True,
+    max_ctx_len: int = 8,
+    h_noise_std: float = 0.10,
+    h_input_drop: float = 0.20,
+    svd_lr_scale: float = 0.15,
 ) -> Dict[str, float]:
-    """Train EAGLE-V2 on CUDA GPU with SVD warm-start, KL distillation, and feature loss."""
+    """Train EAGLE-V2.5 on CUDA GPU with context attention, h_norm noise, SVD warm-start, KL & feature loss."""
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     mapper, h_all, win_compact, seq_ids, t_ids_compact, t_probs_all = load_sharded_dataset(
         shards_dir, max_vocab=max_vocab, horizon=4
     )
     total_n = h_all.size(0)
     horizon = win_compact.size(1) - 1
+
+    # Reconstruct 8-token left-padded causal context window ending at t_{i+1}
+    ctx_compact = torch.zeros((total_n, max_ctx_len), dtype=torch.int32)
+    t_in_col = win_compact[:, 0].to(torch.int32)
+    ctx_compact[:, -1] = t_in_col
+    for back in range(1, max_ctx_len):
+        if total_n > back:
+            same_seq = seq_ids[back:] == seq_ids[:-back]
+            ctx_compact[back:, max_ctx_len - 1 - back] = torch.where(
+                same_seq, t_in_col[:-back], torch.zeros(total_n - back, dtype=torch.int32)
+            )
 
     # Precompute next-state alignment masks cleanly across contiguous sequence rows
     valid_next_h = torch.zeros((horizon, total_n), dtype=torch.bool)
@@ -679,6 +693,8 @@ def train_eagle_v2_on_gpu(
         dropout=dropout,
         num_blocks=num_blocks,
         enable_feat_proj=True,
+        use_ctx_attn=use_ctx_attn,
+        max_ctx_len=max_ctx_len,
     ).to(device)
 
     svd_candidate = svd_warmstart_path or os.path.join(shards_dir, "svd_warmstart.pt")
@@ -699,38 +715,43 @@ def train_eagle_v2_on_gpu(
         except Exception as exc:
             print(f"[Warm-Start] Skipped SVD cache ({exc}); using random init.", flush=True)
 
-    inf_params = sum(p.numel() for n, p in model.named_parameters() if not n.startswith("feat_proj."))
+    inf_params = sum(
+        p.numel() for n, p in model.named_parameters()
+        if not n.startswith("feat_proj.") and n != "lm_head.weight"
+    )
+    arch_tag = "EAGLE-V2.5 (CtxAttn+Noise)" if use_ctx_attn else "EAGLE-V2"
     print("=" * 88)
-    print(f"  EAGLE-V2 GPU TRAINING ({device})")
+    print(f"  {arch_tag} GPU TRAINING ({device})")
     print("=" * 88)
     print(f"• Train={train_indices.size(0):,} | Val={val_indices.size(0):,} | Seqs={len(unique_seqs):,}")
-    print(f"• Vocab={mapper.size:,} | d_draft={d_draft} | Blocks={num_blocks} | Dropout={dropout:.2f} | h_noise={h_noise:.2f} | LR={lr:.1e}")
-    print(f"• Inference Params={inf_params:,} (~{inf_params * 2 / (1024**2):.1f} MB FP16)", flush=True)
+    print(
+        f"• Vocab={mapper.size:,} | d_draft={d_draft} | Blocks={num_blocks} | "
+        f"Dropout={dropout:.2f} | Noise={h_noise_std:.2f} | LR={lr:.1e} (SVD x{svd_lr_scale:.2f})"
+    )
+    print(f"• Unique Inference Params={inf_params:,} (~{inf_params * 2 / (1024**2):.1f} MB FP16)", flush=True)
 
     step_weights = [1.0 / (1.25 ** k) for k in range(horizon)]
     w_sum = sum(step_weights)
     step_weights = [w / w_sum for w in step_weights]
 
-    # Differential LR: preserve SVD-warmstarted vocab/projection manifold while training transition core faster
-    svd_param_ids = set()
-    svd_params = []
-    core_params = []
-    for name, p in model.named_parameters():
-        if not p.requires_grad:
+    svd_params: List[torch.nn.Parameter] = []
+    core_params: List[torch.nn.Parameter] = []
+    seen_pids: Set[int] = set()
+    for pname, param in model.named_parameters():
+        if not param.requires_grad or id(param) in seen_pids:
             continue
-        if name.startswith(("proj_h.", "tok_emb.", "lm_head.", "feat_proj.")):
-            if id(p) not in svd_param_ids:
-                svd_param_ids.add(id(p))
-                svd_params.append(p)
+        seen_pids.add(id(param))
+        if pname.startswith("proj_h.") or pname.startswith("tok_emb.") or pname.startswith("lm_head."):
+            svd_params.append(param)
         else:
-            core_params.append(p)
+            core_params.append(param)
+    param_groups = []
+    if core_params:
+        param_groups.append({"params": core_params, "lr": lr})
+    if svd_params:
+        param_groups.append({"params": svd_params, "lr": lr * svd_lr_scale})
 
-    optimizer = torch.optim.AdamW(
-        [
-            {"params": core_params, "lr": lr, "weight_decay": weight_decay},
-            {"params": svd_params, "lr": lr * svd_lr_mult, "weight_decay": max(weight_decay, 0.08)},
-        ]
-    )
+    optimizer = torch.optim.AdamW(param_groups, lr=lr, weight_decay=weight_decay)
     steps_per_epoch = max(1, math.ceil(train_indices.size(0) / batch_size))
     total_steps = max(1, epochs * steps_per_epoch)
     warmup_steps = max(10, int(0.05 * total_steps))
@@ -746,6 +767,7 @@ def train_eagle_v2_on_gpu(
     val_sample_idx = val_indices[: min(4096, val_indices.size(0))]
     h_val_dev = h_all[val_sample_idx].to(device)
     w_val_dev = win_compact[val_sample_idx].to(device)
+    ctx_val_dev = ctx_compact[val_sample_idx].to(device).long() if use_ctx_attn else None
 
     best_top1 = -1.0
     best_val_loss = float("inf")
@@ -761,15 +783,17 @@ def train_eagle_v2_on_gpu(
         for start in range(0, perm.size(0), batch_size):
             idx = perm[start : start + batch_size]
             hb = h_all[idx].to(device).float()
-            if h_noise > 0.0:
-                h_scale = hb.pow(2).mean(dim=-1, keepdim=True).sqrt().clamp(min=1e-4)
-                hb = hb + (h_noise * h_scale) * torch.randn_like(hb)
-            if dropout > 0.0:
-                hb = F.dropout(hb, p=min(0.15, dropout * 0.5), training=True)
             wb = win_compact[idx].to(device)
+            ctx_b = ctx_compact[idx].to(device).long() if use_ctx_attn else None
 
             logits_list, feats_list = model.forward_unrolled(
-                hb, wb, scheduled_sample_prob=ss_prob, return_features=True
+                hb,
+                wb,
+                scheduled_sample_prob=ss_prob,
+                return_features=True,
+                ctx_tokens=ctx_b,
+                h_noise_std=h_noise_std,
+                h_input_drop=h_input_drop,
             )
             loss = torch.tensor(0.0, device=device)
 
@@ -817,7 +841,7 @@ def train_eagle_v2_on_gpu(
             n_batches += 1
 
         avg_loss = ep_loss / max(1, n_batches)
-        val_m = evaluate_eagle(model, h_val_dev, w_val_dev)
+        val_m = evaluate_eagle(model, h_val_dev, w_val_dev, ctx_val=ctx_val_dev)
 
         improved = (
             ep == 1
@@ -828,7 +852,7 @@ def train_eagle_v2_on_gpu(
             best_top1 = val_m["step1_top1_pct"]
             best_val_loss = val_m["val_loss"]
             best_metrics = {
-                "arch_version": 2.0,
+                "arch_version": 3.0 if use_ctx_attn else 2.0,
                 "epoch": float(ep),
                 "train_loss": round(avg_loss, 4),
                 **val_m,
@@ -837,6 +861,8 @@ def train_eagle_v2_on_gpu(
                 "vocab_size": float(mapper.size),
                 "d_draft": float(d_draft),
                 "num_blocks": float(num_blocks),
+                "use_ctx_attn": bool(use_ctx_attn),
+                "h_noise_std": float(h_noise_std),
             }
             model.save_checkpoint(EAGLE_MODEL_PATH, meta=best_metrics)
             sync_to_drive(drive_dir)
@@ -848,7 +874,7 @@ def train_eagle_v2_on_gpu(
             flush=True,
         )
 
-    print(f"\n[+] Saved EAGLE-V2 head -> {EAGLE_MODEL_PATH} (val step1_top1={best_top1:.1f}%)", flush=True)
+    print(f"\n[+] Saved {arch_tag} head -> {EAGLE_MODEL_PATH} (val step1_top1={best_top1:.1f}%)", flush=True)
     return best_metrics
 
 
@@ -954,16 +980,18 @@ def main() -> int:
     parser.add_argument("--gen-batch-size", type=int, default=8, help="Generation batch size on GPU")
     parser.add_argument("--epochs", type=int, default=30)
     parser.add_argument("--batch-size", type=int, default=256)
-    parser.add_argument("--lr", type=float, default=5e-4)
+    parser.add_argument("--lr", type=float, default=4e-4)
     parser.add_argument("--dropout", type=float, default=0.20)
-    parser.add_argument("--weight-decay", type=float, default=0.05)
+    parser.add_argument("--weight-decay", type=float, default=0.08)
     parser.add_argument("--d-draft", type=int, default=768)
     parser.add_argument("--num-blocks", type=int, default=3)
     parser.add_argument("--max-vocab", type=int, default=24000)
     parser.add_argument("--kl-weight", type=float, default=0.5)
     parser.add_argument("--feat-weight", type=float, default=0.25)
-    parser.add_argument("--h-noise", type=float, default=0.08, help="Gaussian noise scale on h_norm during training")
-    parser.add_argument("--svd-lr-mult", type=float, default=0.25, help="LR multiplier for SVD-warmstarted layers")
+    parser.add_argument("--h-noise", type=float, default=0.10, help="Gaussian noise std ratio on h_norm during training")
+    parser.add_argument("--h-drop", type=float, default=0.20, help="Input dropout on 5120-d h_norm during training")
+    parser.add_argument("--svd-lr-scale", type=float, default=0.15, help="Relative LR multiplier for SVD-initialized layers")
+    parser.add_argument("--no-ctx-attn", action="store_true", help="Disable 8-token context cross-attention")
     parser.add_argument("--drive-dir", type=str, default=None, help="Optional Google Drive folder for auto-resume")
     parser.add_argument("--states-dir", type=str, default=None, help="Override shard cache directory")
     parser.add_argument("--dual-gpu", action="store_true", help="Run 2 parallel GPU workers on Kaggle T4 x2")
@@ -1085,8 +1113,10 @@ def main() -> int:
         weight_decay=args.weight_decay,
         kl_weight=args.kl_weight,
         feat_weight=args.feat_weight,
-        h_noise=args.h_noise,
-        svd_lr_mult=args.svd_lr_mult,
+        use_ctx_attn=not args.no_ctx_attn,
+        h_noise_std=args.h_noise,
+        h_input_drop=args.h_drop,
+        svd_lr_scale=args.svd_lr_scale,
     )
     return 0
 

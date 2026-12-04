@@ -1849,18 +1849,20 @@ class UnifiedForwardEngine:
 
         def eagle_draft(h_norm_t: torch.Tensor, current_tok: int, max_draft: int = 4) -> List[Tuple[int, str, str]]:
             """
-            Option A: Hidden-State EAGLE Multi-Token Predictor (< 3 ms on CPU).
-            Conditions on the 48-layer normalized 14B hidden state + current token,
+            Option A: Hidden-State EAGLE Multi-Token Predictor (< 5 ms on CPU).
+            Conditions on the 48-layer normalized 14B hidden state + recent tokens,
             using a stepped confidence ramp to avoid low-confidence prose misses.
             """
             if self.eagle_head is None:
                 return []
+            recent_ctx = (prompt_tokens + generated_token_ids)[-8:]
             preds = self.eagle_head.predict_draft(
                 h_norm_t,
                 current_tok,
                 max_draft=max_draft,
                 min_prob=0.35,
                 step_thresholds=(0.35, 0.48, 0.58, 0.65),
+                recent_tokens=recent_ctx,
             )
             cands = []
             for tid, _ in preds:
@@ -1918,7 +1920,10 @@ class UnifiedForwardEngine:
                 return False
 
             if self.eagle_head is not None:
-                for tid in self.eagle_head.predict_branches(last_accepted_h_norm, curr_tok, top_k=max_branches):
+                recent_ctx = (prompt_tokens + generated_token_ids)[-8:]
+                for tid in self.eagle_head.predict_branches(
+                    last_accepted_h_norm, curr_tok, top_k=max_branches, recent_tokens=recent_ctx
+                ):
                     if _try_add(tid):
                         return branches
 
@@ -1946,12 +1951,14 @@ class UnifiedForwardEngine:
             if eagle_bypass > 0.0 and self.eagle_head is not None:
                 max_bypass = min(6, max_tokens - generated_count, max_ctx - curr_pos)
                 if max_bypass >= 1:
+                    recent_ctx = (prompt_tokens + generated_token_ids)[-8:]
                     raw_bypass = self.eagle_head.predict_draft(
                         last_accepted_h_norm,
                         next_tok,
                         max_draft=max_bypass,
                         min_prob=eagle_bypass,
                         step_thresholds=None,
+                        recent_tokens=recent_ctx,
                     )
                     bypass_preds: List[Tuple[int, float]] = []
                     for tid, b_prob in raw_bypass:
