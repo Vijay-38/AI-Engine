@@ -99,10 +99,10 @@ def _resolve_dirs(shards_dir: Optional[str], pruned_init_dir: Optional[str], out
         o_dir = os.path.abspath(output_dir)
     else:
         default_work_out = os.path.join(base_work, "healed_student_hf")
-        # Avoid exceeding Kaggle's 19.5 GiB /kaggle/working ceiling when 14 GB weights already reside there
-        if os.path.isdir("/kaggle/working") and shutil.disk_usage(base_work).free < 16 * (1024 ** 3):
+        # Kaggle /kaggle/working is capped at ~19.5 GiB; keep 14 GB FP16 merged HF in /tmp whenever <24 GiB is free
+        if os.path.isdir("/kaggle/working") and shutil.disk_usage(base_work).free < 24 * (1024 ** 3):
             o_dir = os.path.abspath("/tmp/healed_student_hf")
-            print(f"[Disk Guard] /kaggle/working has <16 GB free; writing FP16 merged HF -> {o_dir}", flush=True)
+            print(f"[Disk Guard] Keeping /kaggle/working free for .myai/checkpoints; FP16 merged HF -> {o_dir}", flush=True)
         else:
             o_dir = os.path.abspath(default_work_out)
     os.makedirs(s_dir, exist_ok=True)
@@ -894,6 +894,11 @@ def main() -> int:
                 max_new_tokens=args.max_tokens, gen_batch_size=args.gen_batch_size,
                 worker_id=args.worker_id, device_map=dev_map,
             )
+        if args.worker_id < 0 and os.environ.get("HF_HOME") == "/kaggle/temp/hf_cache":
+            hf_hub_dir = "/kaggle/temp/hf_cache/hub"
+            if os.path.isdir(hf_hub_dir):
+                print("[Disk Guard] Removing temporary 14B HF cache (/kaggle/temp/hf_cache/hub) after extraction...", flush=True)
+                shutil.rmtree(hf_hub_dir, ignore_errors=True)
         if args.worker_id >= 0 or args.stage == "extract":
             return 0
 
