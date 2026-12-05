@@ -925,6 +925,9 @@ def main() -> int:
         _streaming_merge_lora_to_fp16(pruned_init_dir, lora_save_dir, norms_ckpt, output_dir)
 
     if args.stage == "export" or (args.stage == "all" and args.build_myai):
+        if os.path.isfile(os.path.join(output_dir, "config.json")) and os.path.isdir(pruned_init_dir) and pruned_init_dir != output_dir:
+            print(f"[Disk Guard] Removing temporary {pruned_init_dir} (~14 GB) before GGUF export...", flush=True)
+            shutil.rmtree(pruned_init_dir, ignore_errors=True)
         myai_out = export_pruned_myai(output_dir, quant_type=args.quant, out_myai=args.out_myai)
         print(f"\n[Done] Pruned + Healed .myai ready -> {myai_out}")
         print("[Next] Retrain EAGLE-V2.5 on the healed student:")
