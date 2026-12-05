@@ -125,7 +125,7 @@ def build_pruned_student_hf(teacher_id: str, pruned_init_dir: str, target_layers
         except Exception:
             pass
 
-    from huggingface_hub import hf_hub_download, snapshot_download
+    from huggingface_hub import hf_hub_download
     from safetensors.torch import safe_open, save_file
     from transformers import AutoConfig, AutoTokenizer
 
@@ -147,29 +147,6 @@ def build_pruned_student_hf(teacher_id: str, pruned_init_dir: str, target_layers
         cfg.layer_types = [cfg.layer_types[i] for i in keep_layers]
     cfg.save_pretrained(pruned_init_dir)
 
-    # Locate safetensors weight files without downloading unnecessary full cache duplicates
-    if os.path.isdir(teacher_id):
-        repo_dir = teacher_id
-    else:
-        repo_dir = snapshot_download(
-            teacher_id,
-            allow_patterns=["*.safetensors", "model.safetensors.index.json"],
-        )
-
-    index_path = os.path.join(repo_dir, "model.safetensors.index.json")
-    if os.path.isfile(index_path):
-        with open(index_path, "r", encoding="utf-8") as f:
-            weight_map: Dict[str, str] = json.load(f)["weight_map"]
-        shard_to_keys: Dict[str, List[str]] = {}
-        for k, fname in weight_map.items():
-            shard_to_keys.setdefault(fname, []).append(k)
-        shard_files = [(os.path.join(repo_dir, fn), keys) for fn, keys in sorted(shard_to_keys.items())]
-    else:
-        single_st = os.path.join(repo_dir, "model.safetensors")
-        if not os.path.isfile(single_st):
-            single_st = hf_hub_download(teacher_id, "model.safetensors")
-        shard_files = [(single_st, None)]
-
     def _remap_key(key: str) -> Optional[str]:
         if key.startswith("model.layers."):
             parts = key.split(".", 3)
@@ -182,6 +159,30 @@ def build_pruned_student_hf(teacher_id: str, pruned_init_dir: str, target_layers
         if key in ("model.embed_tokens.weight", "model.norm.weight", "lm_head.weight"):
             return key
         return None
+
+    # Stream one safetensors shard at a time and prune unused HF cache blobs to stay well under Kaggle overlay quota
+    is_local_repo = os.path.isdir(teacher_id)
+    shard_items: List[Tuple[str, bool]] = []
+    if is_local_repo:
+        index_path = os.path.join(teacher_id, "model.safetensors.index.json")
+    else:
+        try:
+            index_path = hf_hub_download(teacher_id, "model.safetensors.index.json")
+        except Exception:
+            index_path = ""
+
+    if index_path and os.path.isfile(index_path):
+        with open(index_path, "r", encoding="utf-8") as f:
+            weight_map: Dict[str, str] = json.load(f)["weight_map"]
+        shard_to_keys: Dict[str, List[str]] = {}
+        for k, fname in weight_map.items():
+            shard_to_keys.setdefault(fname, []).append(k)
+        for fn, keys in sorted(shard_to_keys.items()):
+            if any(_remap_key(k) is not None for k in keys):
+                shard_items.append((os.path.join(teacher_id, fn) if is_local_repo else fn, not is_local_repo))
+    else:
+        single_ref = os.path.join(teacher_id, "model.safetensors") if is_local_repo else "model.safetensors"
+        shard_items.append((single_ref, not is_local_repo))
 
     out_shards_dir = pruned_init_dir
     cur_tensors: Dict[str, torch.Tensor] = {}
@@ -203,7 +204,8 @@ def build_pruned_student_hf(teacher_id: str, pruned_init_dir: str, target_layers
         cur_bytes = 0
         gc.collect()
 
-    for sf_path, _ in shard_files:
+    for sf_ref, needs_dl in shard_items:
+        sf_path = hf_hub_download(teacher_id, sf_ref) if needs_dl else sf_ref
         with safe_open(sf_path, framework="pt", device="cpu") as f:
             for k in f.keys():
                 new_k = _remap_key(k)
@@ -214,6 +216,14 @@ def build_pruned_student_hf(teacher_id: str, pruned_init_dir: str, target_layers
                 cur_bytes += t.numel() * t.element_size()
                 if cur_bytes >= max_shard_bytes:
                     _flush_out_shard()
+        if needs_dl:
+            blob_p = os.path.realpath(sf_path)
+            for p_rm in (sf_path, blob_p):
+                if p_rm and os.path.isfile(p_rm):
+                    try:
+                        os.remove(p_rm)
+                    except OSError:
+                        pass
     _flush_out_shard()
 
     # Rename with total shard count and build index json
@@ -814,6 +824,8 @@ def export_pruned_myai(hf_dir: str, quant_type: str = "Q2_K", out_myai: Optional
 
     from export_unified import build_unified_model
     build_unified_model(source_gguf=q_gguf, output_path=out_myai, mode="native", vocab_json_path=vocab_arg)
+    if os.path.isfile(q_gguf):
+        os.remove(q_gguf)
     return out_myai
 
 
@@ -909,6 +921,7 @@ def main() -> int:
         lora_save_dir, norms_ckpt = _resolve_lora_dir(output_dir)
         if not os.path.isfile(os.path.join(lora_save_dir, "adapter_model.safetensors")):
             raise RuntimeError(f"No trained LoRA checkpoint found in {lora_save_dir}.")
+        build_pruned_student_hf(args.teacher_model, pruned_init_dir, target_layers=args.target_layers)
         _streaming_merge_lora_to_fp16(pruned_init_dir, lora_save_dir, norms_ckpt, output_dir)
 
     if args.stage == "export" or (args.stage == "all" and args.build_myai):
