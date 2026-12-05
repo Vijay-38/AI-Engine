@@ -608,10 +608,27 @@ def heal_pruned_student(
     n_train = sum(p.numel() for p in trainable_0)
     print(f"[Heal] Trainable parameters: {n_train:,} (LoRA r={lora_r} + {len(norm_param_names)} RMSNorms)", flush=True)
 
-    total_seqs = 0
+    from concurrent.futures import ThreadPoolExecutor
+
+    ram_records: List[Dict[str, object]] = []
+    ram_bytes = 0
     for sp in shard_files:
         d = torch.load(sp, map_location="cpu", weights_only=False)
-        total_seqs += len(d["records"])
+        for r in d["records"]:
+            if int(r["input_ids"].size(0)) - int(r["resp_start"]) >= 4:
+                ram_records.append(r)
+                ram_bytes += (
+                    r["input_ids"].numel() * r["input_ids"].element_size()
+                    + r["topk_ids"].numel() * r["topk_ids"].element_size()
+                    + r["topk_probs"].numel() * r["topk_probs"].element_size()
+                    + r["h_teacher"].numel() * r["h_teacher"].element_size()
+                )
+    total_seqs = len(ram_records)
+    print(
+        f"[Heal] Cached {total_seqs:,} sequences in System RAM ({ram_bytes / (1024 ** 3):.2f} GB) -> "
+        f"feeding {'T4-0 + T4-1 in parallel' if use_two_gpus else 'T4-0'}",
+        flush=True,
+    )
     eff_step_seqs = grad_accum * (2 if use_two_gpus else 1)
     steps_per_epoch = max(1, total_seqs // eff_step_seqs)
     total_opt_steps = max(1, epochs * steps_per_epoch)
@@ -623,6 +640,7 @@ def heal_pruned_student(
     dev0 = torch.device("cuda:0")
     dev1 = torch.device("cuda:1") if use_two_gpus else None
     best_loss = float("inf")
+    gpu_pool = ThreadPoolExecutor(max_workers=2) if (model_1 is not None and dev1 is not None) else None
 
     def _backward_rec(
         m_gpu,
@@ -686,64 +704,67 @@ def heal_pruned_student(
                     p1.data.copy_(p0.data.to(dev1, non_blocking=True))
             torch.cuda.synchronize(dev1)
 
+    log_every = max(1, total_seqs // 8)
     for ep in range(1, epochs + 1):
         model_0.train()
         if model_1 is not None:
             model_1.train()
-        shuffled = list(shard_files)
-        random.shuffle(shuffled)
+        ep_indices = list(range(total_seqs))
+        random.shuffle(ep_indices)
         ep_kl = ep_ce = ep_cos = 0.0
         ep_n = 0
         micro = 0
+        next_log = log_every
         optimizer.zero_grad(set_to_none=True)
         if model_1 is not None:
             model_1.zero_grad(set_to_none=True)
         t_ep = time.perf_counter()
 
-        for s_idx, sp in enumerate(shuffled):
-            payload = torch.load(sp, map_location="cpu", weights_only=False)
-            recs = [r for r in payload["records"] if int(r["input_ids"].size(0)) - int(r["resp_start"]) >= 4]
-            random.shuffle(recs)
-
-            if model_1 is not None and dev1 is not None:
-                for i in range(0, len(recs), 2):
-                    scale_v = float(scaler.get_scale())
-                    if i + 1 < len(recs):
-                        m0_l: List[Tuple[float, float, float]] = []
-                        m1_l: List[Tuple[float, float, float]] = []
-                        t0 = threading.Thread(target=_backward_rec, args=(model_0, dev0, recs[i], scale_v, float(grad_accum * 2), m0_l, True))
-                        t1 = threading.Thread(target=_backward_rec, args=(model_1, dev1, recs[i + 1], scale_v, float(grad_accum * 2), m1_l, False))
-                        t0.start()
-                        t1.start()
-                        t0.join()
-                        t1.join()
-                        for kl_v, ce_v, co_v in m0_l + m1_l:
-                            ep_kl += kl_v; ep_ce += ce_v; ep_cos += co_v; ep_n += 1
-                    else:
-                        m0_l = []
-                        _backward_rec(model_0, dev0, recs[i], scale_v, float(grad_accum), m0_l, use_scaler=True)
-                        for kl_v, ce_v, co_v in m0_l:
-                            ep_kl += kl_v; ep_ce += ce_v; ep_cos += co_v; ep_n += 1
-                    micro += 1
-                    if micro % grad_accum == 0:
-                        _step_optimizer()
-            else:
-                for r in recs:
+        if gpu_pool is not None and model_1 is not None and dev1 is not None:
+            for i in range(0, total_seqs, 2):
+                scale_v = float(scaler.get_scale())
+                if i + 1 < total_seqs:
+                    m0_l: List[Tuple[float, float, float]] = []
+                    m1_l: List[Tuple[float, float, float]] = []
+                    f0 = gpu_pool.submit(_backward_rec, model_0, dev0, ram_records[ep_indices[i]], scale_v, float(grad_accum * 2), m0_l, True)
+                    f1 = gpu_pool.submit(_backward_rec, model_1, dev1, ram_records[ep_indices[i + 1]], scale_v, float(grad_accum * 2), m1_l, False)
+                    f0.result()
+                    f1.result()
+                    for kl_v, ce_v, co_v in m0_l + m1_l:
+                        ep_kl += kl_v; ep_ce += ce_v; ep_cos += co_v; ep_n += 1
+                else:
                     m0_l = []
-                    _backward_rec(model_0, dev0, r, 1.0, float(grad_accum), m0_l, use_scaler=True)
+                    _backward_rec(model_0, dev0, ram_records[ep_indices[i]], scale_v, float(grad_accum), m0_l, use_scaler=True)
                     for kl_v, ce_v, co_v in m0_l:
                         ep_kl += kl_v; ep_ce += ce_v; ep_cos += co_v; ep_n += 1
-                    micro += 1
-                    if micro % grad_accum == 0:
-                        _step_optimizer()
-
-            if (s_idx + 1) % 10 == 0 or (s_idx + 1) == len(shuffled):
-                print(
-                    f"[Heal Ep {ep}/{epochs} shard {s_idx+1}/{len(shuffled)}] "
-                    f"kl={ep_kl/max(ep_n,1):.4f} | ce={ep_ce/max(ep_n,1):.4f} | cos_err={ep_cos/max(ep_n,1):.4f} | "
-                    f"{time.perf_counter()-t_ep:.0f}s",
-                    flush=True,
-                )
+                micro += 1
+                if micro % grad_accum == 0:
+                    _step_optimizer()
+                if ep_n >= next_log or (i + 2) >= total_seqs:
+                    print(
+                        f"[Heal Ep {ep}/{epochs} seq {ep_n}/{total_seqs}] "
+                        f"kl={ep_kl/max(ep_n,1):.4f} | ce={ep_ce/max(ep_n,1):.4f} | cos_err={ep_cos/max(ep_n,1):.4f} | "
+                        f"{time.perf_counter()-t_ep:.0f}s",
+                        flush=True,
+                    )
+                    next_log += log_every
+        else:
+            for idx_pos, rec_idx in enumerate(ep_indices):
+                m0_l = []
+                _backward_rec(model_0, dev0, ram_records[rec_idx], 1.0, float(grad_accum), m0_l, use_scaler=True)
+                for kl_v, ce_v, co_v in m0_l:
+                    ep_kl += kl_v; ep_ce += ce_v; ep_cos += co_v; ep_n += 1
+                micro += 1
+                if micro % grad_accum == 0:
+                    _step_optimizer()
+                if ep_n >= next_log or (idx_pos + 1) == total_seqs:
+                    print(
+                        f"[Heal Ep {ep}/{epochs} seq {ep_n}/{total_seqs}] "
+                        f"kl={ep_kl/max(ep_n,1):.4f} | ce={ep_ce/max(ep_n,1):.4f} | cos_err={ep_cos/max(ep_n,1):.4f} | "
+                        f"{time.perf_counter()-t_ep:.0f}s",
+                        flush=True,
+                    )
+                    next_log += log_every
 
         if micro % grad_accum != 0:
             _step_optimizer()
@@ -756,7 +777,9 @@ def heal_pruned_student(
             torch.save(norm_state, norms_ckpt)
             print(f"[Heal] Saved checkpoint -> {lora_save_dir} (avg_loss={avg_loss:.4f})", flush=True)
 
-    del model_0, model_1, optimizer, scheduler, scaler
+    if gpu_pool is not None:
+        gpu_pool.shutdown(wait=True)
+    del ram_records, model_0, model_1, optimizer, scheduler, scaler
     gc.collect()
     torch.cuda.empty_cache()
 
