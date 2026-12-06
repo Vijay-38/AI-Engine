@@ -239,7 +239,13 @@ def extract_early_exit_shards(
     worker_id: int = -1,
     device_map: object = "auto",
 ) -> None:
-    model, tokenizer, dev = load_hf_14b_gpu(model_id, device_map=device_map)
+    model, tokenizer, _use_4bit = load_hf_14b_gpu(model_id, device_map=device_map)
+    try:
+        dev = model.get_input_embeddings().weight.device
+    except Exception:
+        dev = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+    if dev.type == "meta":
+        dev = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
     n_layers = int(getattr(model.config, "num_hidden_layers", 48))
     if exit_layer <= 0 or exit_layer >= n_layers:
         raise ValueError(f"exit_layer must be in 1..{n_layers - 1}, got {exit_layer}")
