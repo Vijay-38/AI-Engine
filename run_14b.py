@@ -312,6 +312,9 @@ def execute_unified_14b(
     fast_8tps: bool = False,
     active_layers: Optional[int] = None,
     gate_thresh: Optional[float] = None,
+    closed_loop_05b: bool = False,
+    early_exit_24l: bool = False,
+    early_exit_conf: float = 0.90,
 ):
     """
     Executes 14B directly from the Single-File Optimized Model Container (.myai).
@@ -398,6 +401,9 @@ def execute_unified_14b(
         fast_8tps=fast_8tps,
         active_layers=active_layers,
         gate_threshold=gate_thresh,
+        closed_loop_05b=closed_loop_05b,
+        early_exit_24l=early_exit_24l,
+        early_exit_conf=early_exit_conf,
     ):
         sys.stdout.write(chunk)
         sys.stdout.flush()
@@ -427,6 +433,23 @@ def execute_unified_14b(
     e_byp = getattr(engine, "last_eagle_bypass_count", 0)
     if e_byp > 0:
         stopwatch.add_metric("EAGLE-14B Bypass", f"{e_byp} tokens (instant high-confidence stream, threshold={eagle_bypass:.2f})")
+    ft12 = getattr(engine, "last_fast_tier12_hits", 0)
+    t4fb = getattr(engine, "last_tier4_fallback_count", 0)
+    if ft12 > 0 or t4fb > 0:
+        stopwatch.add_metric("LM-Head Tier Optimization", f"{ft12} Tier1-2 fast-accepts (1.2ms) | {t4fb} Tier-4 confidence fallbacks")
+    cl_calls = getattr(engine, "last_closed_loop_calls", 0)
+    if cl_calls > 0:
+        cl_att = getattr(engine, "last_closed_loop_attempts", 0)
+        cl_hit = getattr(engine, "last_closed_loop_matches", 0)
+        cl_ms = getattr(engine, "last_closed_loop_draft_ms", 0.0)
+        cl_pct = (cl_hit / max(cl_att, 1)) * 100.0 if cl_att > 0 else 0.0
+        stopwatch.add_metric("Closed-Loop 0.5B (raw)", f"{cl_hit}/{cl_att} matched ({cl_pct:.1f}%) | {cl_calls} calls ({cl_ms/max(cl_calls,1):.1f} ms/call, {cl_ms/1000.0:.2f}s total)")
+    ee_p1 = getattr(engine, "last_early_exit_part1_hits", 0)
+    ee_p2 = getattr(engine, "last_early_exit_part2_escalations", 0)
+    if ee_p1 > 0 or ee_p2 > 0:
+        ee_tot = max(ee_p1 + ee_p2, 1)
+        ee_pct = (ee_p1 / ee_tot) * 100.0
+        stopwatch.add_metric("Early-Exit Part 1 / Part 2", f"{ee_p1}/{ee_tot} fast 24L exits ({ee_pct:.1f}%) | {ee_p2} batched 48L escalations (<{early_exit_conf:.2f})")
     t1_hits = getattr(engine, "last_top_layer_hits", 0)
     t2_hits = getattr(engine, "last_layer_05b_hits", 0)
     t3_hits = getattr(engine, "last_learned_layer_hits", 0)
@@ -1143,7 +1166,8 @@ def execute_pruned_32l_14b(
     prompt: str,
     target_model: str,
     max_tokens: int = 150,
-    num_ctx: int = 512
+    num_ctx: int = 512,
+    use_bitnet: bool = False
 ):
     """
     Plan B: Block Influence Pruning + 2-Bit Quantization (Monolithic 2.8 GB Model).
@@ -1437,6 +1461,9 @@ def main():
     parser.add_argument("--fast-8tps", action="store_true", help="Enable C++ fused BI-active layer + sparse FFN + multi-token EAGLE bypass profile targeting 8+ tok/s")
     parser.add_argument("--active-layers", type=int, default=None, help="Override BI-ranked active transformer layer count (1..48, default: 48)")
     parser.add_argument("--gate-thresh", type=float, default=None, help="FFN SwiGLU gate threshold for sparse Up/Down bypass (e.g. -1.5)")
+    parser.add_argument("--closed-loop-05b", action="store_true", help="Test live closed-loop Ollama qwen2.5-coder:0.5b drafting (raw=True ChatML prefix)")
+    parser.add_argument("--early-exit-24l", action="store_true", help="Enable Part 1 (0..23) fast early-exit with batched Part 2 (24..47) backup escalation")
+    parser.add_argument("--exit-conf", type=float, default=0.90, help="Calibrated Part 1 early-exit confidence threshold (default: 0.90)")
     args = parser.parse_args()
 
     # If --serve is passed, launch OpenAI-compatible REST server directly
@@ -1487,13 +1514,18 @@ def main():
 
     # Plan B: Block Influence 32-Layer Monolithic Mode (< 2.85 GB RAM, zero swap)
     if args.pruned_32l:
-        execute_pruned_32l_14b(
-            args.prompt or DEFAULT_PROMPT,
-            target_model=target_model,
-            max_tokens=args.max_tokens,
-            num_ctx=args.ctx
-        )
-        return
+        if args.myai or target_model.endswith(".myai"):
+            if args.active_layers is None:
+                args.active_layers = 32
+        else:
+            execute_pruned_32l_14b(
+                args.prompt or DEFAULT_PROMPT,
+                target_model=target_model,
+                max_tokens=args.max_tokens,
+                num_ctx=args.ctx,
+                use_bitnet=args.bitnet
+            )
+            return
 
     # 1. Strict Under-4GB Mode
     if args.under4gb:
@@ -1554,6 +1586,9 @@ def main():
                 fast_8tps=args.fast_8tps,
                 active_layers=args.active_layers,
                 gate_thresh=args.gate_thresh,
+                closed_loop_05b=args.closed_loop_05b,
+                early_exit_24l=args.early_exit_24l,
+                early_exit_conf=args.exit_conf,
             )
             return
 
@@ -1578,6 +1613,9 @@ def main():
                     fast_8tps=args.fast_8tps,
                     active_layers=args.active_layers,
                     gate_thresh=args.gate_thresh,
+                    closed_loop_05b=args.closed_loop_05b,
+                    early_exit_24l=args.early_exit_24l,
+                    early_exit_conf=args.exit_conf,
                 )
             except KeyboardInterrupt:
                 print(f"\n{Color.YELLOW}Interrupted. Exiting...{Color.RESET}\n")

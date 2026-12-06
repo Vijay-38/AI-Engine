@@ -430,6 +430,8 @@ class TieredEmbeddingCache:
         from core.gguf_parser import GGMLType
         if self.emb_dtype == int(GGMLType.Q2_K) and hasattr(self.lib, "ggml_embedding_q2_k"):
             self.lib.ggml_embedding_q2_k(self.emb_ptr, token_id, out_ptr, self.d_model)
+        elif self.emb_dtype == int(GGMLType.Q3_K) and hasattr(self.lib, "ggml_embedding_q3_k"):
+            self.lib.ggml_embedding_q3_k(self.emb_ptr, token_id, out_ptr, self.d_model)
         elif self.emb_dtype == int(GGMLType.Q4_K) and hasattr(self.lib, "ggml_embedding_q4_k"):
             self.lib.ggml_embedding_q4_k(self.emb_ptr, token_id, out_ptr, self.d_model)
         elif self.emb_dtype == int(GGMLType.Q6_K) and hasattr(self.lib, "ggml_embedding_q6_k"):

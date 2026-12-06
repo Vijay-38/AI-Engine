@@ -950,6 +950,15 @@ def _get_native_gemv_lib():
                 ]
                 lib.ggml_embedding_q2_k.restype = None
 
+            if hasattr(lib, "ggml_embedding_q3_k"):
+                lib.ggml_embedding_q3_k.argtypes = [
+                    ctypes.c_void_p,  # raw_tensor
+                    ctypes.c_int,     # token_id
+                    ctypes.c_void_p,  # out_x
+                    ctypes.c_int      # d_model
+                ]
+                lib.ggml_embedding_q3_k.restype = None
+
             if hasattr(lib, "ggml_embedding_q4_k"):
                 lib.ggml_embedding_q4_k.argtypes = [
                     ctypes.c_void_p,  # raw_tensor

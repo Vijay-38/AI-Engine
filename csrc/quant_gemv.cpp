@@ -2417,6 +2417,24 @@ EXPORT_API void ggml_embedding_q2_k(
 }
 
 /**
+ * Extract embedding vector for token_id from Q3_K embedding table.
+ */
+EXPORT_API void ggml_embedding_q3_k(
+    const void* __restrict__ raw_tensor,
+    int token_id,
+    float* __restrict__ out_x,
+    int d_model
+) {
+    const block_q3_K* blocks = static_cast<const block_q3_K*>(raw_tensor);
+    const int num_blocks_per_row = d_model / QK_K;
+    const block_q3_K* row_blocks = blocks + static_cast<size_t>(token_id) * num_blocks_per_row;
+
+    for (int b = 0; b < num_blocks_per_row; ++b) {
+        dequantize_block_q3_K(row_blocks + b, out_x + b * QK_K);
+    }
+}
+
+/**
  * Extract embedding vector for token_id from Q8_0 embedding table.
  */
 
