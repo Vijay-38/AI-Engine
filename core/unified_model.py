@@ -678,9 +678,69 @@ class UnifiedForwardEngine:
         self.last_eagle_draft_matches = 0
         self.last_eagle_draft_attempts = 0
         self.last_eagle_bypass_count = 0
+        self._particle_core = None
+        self._particle_descs = None
+        self._particle_stats = torch.zeros(2, dtype=torch.int64)
+        self.last_particle_rows_run = 0
+        self.last_particle_rows_total = 0
 
         from core.eagle_head import EagleMultiTokenHead
         self.eagle_head = EagleMultiTokenHead.try_load_default()
+
+    def _dispatch_layers_cpp(
+        self,
+        x_ptr: int,
+        k_cache: torch.Tensor,
+        v_cache: torch.Tensor,
+        batch_size: int,
+        start_pos: int,
+        max_ctx: int,
+    ) -> None:
+        """Executes all active layers in C++ AVX2, using Core Particle Routing when enabled."""
+        if (
+            self._particle_descs is not None
+            and hasattr(self.lib, "unified_forward_layers_particle_avx2")
+        ):
+            self.lib.unified_forward_layers_particle_avx2(
+                self._layer_descs,
+                self._particle_descs,
+                self.num_layers,
+                x_ptr,
+                k_cache.data_ptr(),
+                v_cache.data_ptr(),
+                batch_size,
+                start_pos,
+                max_ctx,
+                self.d_model,
+                self.num_heads,
+                self.num_kv_heads,
+                self.head_dim,
+                self.d_ffn,
+                ctypes.c_float(self.eps),
+                ctypes.c_float(self.freq_base),
+                ctypes.c_float(self.gate_threshold),
+                self._particle_stats.data_ptr(),
+            )
+            return
+
+        self.lib.unified_forward_layers_avx2(
+            self._layer_descs,
+            self.num_layers,
+            x_ptr,
+            k_cache.data_ptr(),
+            v_cache.data_ptr(),
+            batch_size,
+            start_pos,
+            max_ctx,
+            self.d_model,
+            self.num_heads,
+            self.num_kv_heads,
+            self.head_dim,
+            self.d_ffn,
+            ctypes.c_float(self.eps),
+            ctypes.c_float(self.freq_base),
+            ctypes.c_float(self.gate_threshold),
+        )
 
     def set_active_profile(
         self,
@@ -943,24 +1003,7 @@ class UnifiedForwardEngine:
             embed_cache.lookup(tok, X[i].data_ptr())
 
         if hasattr(self.lib, "unified_forward_layers_avx2"):
-            self.lib.unified_forward_layers_avx2(
-                self._layer_descs,
-                self.num_layers,
-                X.data_ptr(),
-                k_cache.data_ptr(),
-                v_cache.data_ptr(),
-                N,
-                start_pos,
-                max_ctx,
-                self.d_model,
-                self.num_heads,
-                self.num_kv_heads,
-                self.head_dim,
-                self.d_ffn,
-                ctypes.c_float(self.eps),
-                ctypes.c_float(self.freq_base),
-                ctypes.c_float(self.gate_threshold),
-            )
+            self._dispatch_layers_cpp(X.data_ptr(), k_cache, v_cache, N, start_pos, max_ctx)
             return X
 
         X_norm = torch.empty(N, self.d_model, dtype=torch.float32)
@@ -1085,11 +1128,49 @@ class UnifiedForwardEngine:
         early_exit_24l: bool = False,
         early_exit_conf: float = 0.90,
         early_exit_path: Optional[str] = None,
+        particles: bool = False,
+        particle_min_frac: float = 0.25,
+        particle_max_frac: float = 0.50,
+        particle_energy: float = 0.90,
+        particle_path: Optional[str] = None,
     ) -> Iterator[str]:
         """
         Executes pure C++ AVX2 SIMD inference streaming directly from the single-file .myai container.
         Multiplication-free BitNet Base-3 GEMVs with Strategy C Cold Masking and Strategy B Embedding Cache.
         """
+        self._particle_descs = None
+        self._particle_stats.zero_()
+        self.last_particle_rows_run = 0
+        self.last_particle_rows_total = 0
+        if particles:
+            try:
+                from core.particle_core import ParticleCore14B, PARTICLE_CORE_PATH
+                p_path = particle_path or PARTICLE_CORE_PATH
+                p_core = ParticleCore14B.load_checkpoint(p_path)
+                if (
+                    p_core is not None
+                    and p_core.num_layers == self.num_layers
+                    and p_core.d_model == self.d_model
+                    and p_core.d_ffn == self.d_ffn
+                ):
+                    self._particle_core = p_core
+                    self._particle_descs = p_core.build_c_descriptors(
+                        min_keep_frac=particle_min_frac,
+                        max_keep_frac=particle_max_frac,
+                        energy_keep=particle_energy,
+                    )
+                    print(
+                        f"[Particles] Loaded Core Particle Router ({p_path}) | "
+                        f"clusters={p_core.n_clusters}x{p_core.cluster_size} rank={p_core.rank} clustered={p_core.clustered} | "
+                        f"budget={particle_min_frac*100:.0f}%..{particle_max_frac*100:.0f}% (energy={particle_energy*100:.0f}%)"
+                    )
+                elif p_core is None:
+                    print(f"[Particles] Router checkpoint not found at {p_path}; running dense FFN.")
+                else:
+                    print(f"[Particles] Shape mismatch vs model ({self.num_layers}x{self.d_model}x{self.d_ffn}); running dense FFN.")
+            except Exception as p_err:
+                print(f"[Particles] Router load error ({p_err}); running dense FFN.")
+
         early_exit_bridge = None
         if early_exit_24l:
             try:
@@ -1399,24 +1480,7 @@ class UnifiedForwardEngine:
             t_start_step = time.time()
             if pos < max_ctx and hasattr(self.lib, "unified_forward_layers_avx2"):
                 embed_cache.lookup(token_id, x_ptr)
-                self.lib.unified_forward_layers_avx2(
-                    self._layer_descs,
-                    self.num_layers,
-                    x_ptr,
-                    k_cache.data_ptr(),
-                    v_cache.data_ptr(),
-                    1,
-                    pos,
-                    max_ctx,
-                    self.d_model,
-                    self.num_heads,
-                    self.num_kv_heads,
-                    self.head_dim,
-                    self.d_ffn,
-                    ctypes.c_float(self.eps),
-                    ctypes.c_float(self.freq_base),
-                    ctypes.c_float(self.gate_threshold),
-                )
+                self._dispatch_layers_cpp(x_ptr, k_cache, v_cache, 1, pos, max_ctx)
             else:
                 # 1. Lookup embedding
                 embed_cache.lookup(token_id, x_ptr)
@@ -2216,24 +2280,7 @@ class UnifiedForwardEngine:
             _set_layer_active_range(split_L, self.num_layers)
             try:
                 if hasattr(self.lib, "unified_forward_layers_avx2"):
-                    self.lib.unified_forward_layers_avx2(
-                        self._layer_descs,
-                        self.num_layers,
-                        X_p2.data_ptr(),
-                        k_cache.data_ptr(),
-                        v_cache.data_ptr(),
-                        M,
-                        start_pos,
-                        max_ctx,
-                        self.d_model,
-                        self.num_heads,
-                        self.num_kv_heads,
-                        self.head_dim,
-                        self.d_ffn,
-                        ctypes.c_float(self.eps),
-                        ctypes.c_float(self.freq_base),
-                        ctypes.c_float(self.gate_threshold),
-                    )
+                    self._dispatch_layers_cpp(X_p2.data_ptr(), k_cache, v_cache, M, start_pos, max_ctx)
                 else:
                     raise RuntimeError("unified_forward_layers_avx2 is required for Part 2 batch escalation")
             finally:
@@ -2556,6 +2603,9 @@ class UnifiedForwardEngine:
         self.last_early_exits = early_exits_count[0]
         self.last_early_exit_part1_hits = early_exit_part1_hits[0]
         self.last_early_exit_part2_escalations = early_exit_part2_escalations[0]
+        self.last_particle_rows_run = int(self._particle_stats[0].item())
+        self.last_particle_rows_total = int(self._particle_stats[1].item())
+        self._particle_descs = None
         self.last_branch_hits = branch_hits[0]
         self.last_branch_attempts = branch_attempts[0]
         self.last_eagle_draft_matches = eagle_matches[0]

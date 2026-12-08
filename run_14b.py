@@ -315,6 +315,10 @@ def execute_unified_14b(
     closed_loop_05b: bool = False,
     early_exit_24l: bool = False,
     early_exit_conf: float = 0.90,
+    particles: bool = False,
+    particle_min_frac: float = 0.25,
+    particle_max_frac: float = 0.50,
+    particle_energy: float = 0.90,
 ):
     """
     Executes 14B directly from the Single-File Optimized Model Container (.myai).
@@ -404,6 +408,10 @@ def execute_unified_14b(
         closed_loop_05b=closed_loop_05b,
         early_exit_24l=early_exit_24l,
         early_exit_conf=early_exit_conf,
+        particles=particles,
+        particle_min_frac=particle_min_frac,
+        particle_max_frac=particle_max_frac,
+        particle_energy=particle_energy,
     ):
         sys.stdout.write(chunk)
         sys.stdout.flush()
@@ -450,6 +458,12 @@ def execute_unified_14b(
         ee_tot = max(ee_p1 + ee_p2, 1)
         ee_pct = (ee_p1 / ee_tot) * 100.0
         stopwatch.add_metric("Early-Exit Part 1 / Part 2", f"{ee_p1}/{ee_tot} fast 24L exits ({ee_pct:.1f}%) | {ee_p2} batched 48L escalations (<{early_exit_conf:.2f})")
+    p_run = getattr(engine, "last_particle_rows_run", 0)
+    p_tot = getattr(engine, "last_particle_rows_total", 0)
+    if p_tot > 0:
+        p_act_pct = (p_run / max(p_tot, 1)) * 100.0
+        p_skip_pct = 100.0 - p_act_pct
+        stopwatch.add_metric("3D Particle Core Router", f"{p_act_pct:.1f}% FFN particles active ({p_skip_pct:.1f}% FFN skipped)")
     t1_hits = getattr(engine, "last_top_layer_hits", 0)
     t2_hits = getattr(engine, "last_layer_05b_hits", 0)
     t3_hits = getattr(engine, "last_learned_layer_hits", 0)
@@ -1464,6 +1478,10 @@ def main():
     parser.add_argument("--closed-loop-05b", action="store_true", help="Test live closed-loop Ollama qwen2.5-coder:0.5b drafting (raw=True ChatML prefix)")
     parser.add_argument("--early-exit-24l", action="store_true", help="Enable Part 1 (0..23) fast early-exit with batched Part 2 (24..47) backup escalation")
     parser.add_argument("--exit-conf", type=float, default=0.90, help="Calibrated Part 1 early-exit confidence threshold (default: 0.90)")
+    parser.add_argument("--particles", action="store_true", help="Enable Core Particle Predictor dynamic sparse FFN routing (models/particle_core_14b.pt)")
+    parser.add_argument("--particle-min", type=float, default=0.25, help="Minimum FFN particle fraction per layer (default: 0.25)")
+    parser.add_argument("--particle-max", type=float, default=0.50, help="Maximum FFN particle fraction per layer (default: 0.50)")
+    parser.add_argument("--particle-energy", type=float, default=0.90, help="Cumulative predicted FFN energy mass to retain (default: 0.90)")
     args = parser.parse_args()
 
     # If --serve is passed, launch OpenAI-compatible REST server directly
@@ -1589,6 +1607,10 @@ def main():
                 closed_loop_05b=args.closed_loop_05b,
                 early_exit_24l=args.early_exit_24l,
                 early_exit_conf=args.exit_conf,
+                particles=args.particles,
+                particle_min_frac=args.particle_min,
+                particle_max_frac=args.particle_max,
+                particle_energy=args.particle_energy,
             )
             return
 
@@ -1616,6 +1638,10 @@ def main():
                     closed_loop_05b=args.closed_loop_05b,
                     early_exit_24l=args.early_exit_24l,
                     early_exit_conf=args.exit_conf,
+                    particles=args.particles,
+                    particle_min_frac=args.particle_min,
+                    particle_max_frac=args.particle_max,
+                    particle_energy=args.particle_energy,
                 )
             except KeyboardInterrupt:
                 print(f"\n{Color.YELLOW}Interrupted. Exiting...{Color.RESET}\n")

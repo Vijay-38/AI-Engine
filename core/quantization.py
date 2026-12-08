@@ -590,6 +590,23 @@ class LayerDescC(ctypes.Structure):
     ]
 
 
+class ParticleLayerDescC(ctypes.Structure):
+    """C descriptor for per-layer low-rank Core Particle Predictor routing."""
+    _fields_ = [
+        ("u_proj", ctypes.c_void_p),
+        ("v_proj", ctypes.c_void_p),
+        ("v_bias", ctypes.c_void_p),
+        ("perm", ctypes.c_void_p),
+        ("rank", ctypes.c_int32),
+        ("n_clusters", ctypes.c_int32),
+        ("cluster_size", ctypes.c_int32),
+        ("min_keep_frac", ctypes.c_float),
+        ("max_keep_frac", ctypes.c_float),
+        ("energy_keep", ctypes.c_float),
+        ("active", ctypes.c_int32),
+    ]
+
+
 def _get_native_gemv_lib():
     """Loads OpenMP AVX2 C++ kernel for multi-core parallel GEMV."""
     global _cpp_gemv_lib, _cpp_lib_attempted
@@ -1097,6 +1114,29 @@ def _get_native_gemv_lib():
                     ctypes.c_float,              # gate_threshold
                 ]
                 lib.unified_forward_layers_avx2.restype = None
+
+            if hasattr(lib, "unified_forward_layers_particle_avx2"):
+                lib.unified_forward_layers_particle_avx2.argtypes = [
+                    ctypes.POINTER(LayerDescC),         # layers
+                    ctypes.POINTER(ParticleLayerDescC), # p_layers
+                    ctypes.c_int,                       # num_layers
+                    ctypes.c_void_p,                    # x_batch
+                    ctypes.c_void_p,                    # k_cache
+                    ctypes.c_void_p,                    # v_cache
+                    ctypes.c_int,                       # batch_size
+                    ctypes.c_int,                       # start_pos
+                    ctypes.c_int,                       # max_ctx
+                    ctypes.c_int,                       # d_model
+                    ctypes.c_int,                       # num_heads
+                    ctypes.c_int,                       # num_kv_heads
+                    ctypes.c_int,                       # head_dim
+                    ctypes.c_int,                       # d_ffn
+                    ctypes.c_float,                     # eps
+                    ctypes.c_float,                     # freq_base
+                    ctypes.c_float,                     # gate_threshold
+                    ctypes.c_void_p,                    # stats_out (uint64_t[2])
+                ]
+                lib.unified_forward_layers_particle_avx2.restype = None
 
             _cpp_gemv_lib = lib
         except Exception:

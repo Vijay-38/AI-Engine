@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstring>
 #include <vector>
+#include <algorithm>
 
 #if defined(_OPENMP)
 #include <omp.h>
@@ -684,7 +685,8 @@ static inline void dot_row_q2_k_q8k_t(
     const block_q2_K* __restrict__ row_blocks,
     const block_q8_K* __restrict__ q8_t,
     int num_blocks,
-    float* __restrict__ out
+    float* __restrict__ out,
+    const uint8_t* __restrict__ blk_active = nullptr
 ) {
     const __m256i mask3_256 = _mm256_set1_epi8(3);
     const __m128i mask0f_128 = _mm_set1_epi8(0x0F);
@@ -692,6 +694,7 @@ static inline void dot_row_q2_k_q8k_t(
     for (int i = 0; i < B; ++i) sumf[i] = 0.0f;
 
     for (int b = 0; b < num_blocks; ++b) {
+        if (blk_active && !blk_active[b]) continue;
         if (b + 2 < num_blocks) {
             _mm_prefetch(reinterpret_cast<const char*>(row_blocks + b + 2), _MM_HINT_T0);
         }
@@ -821,13 +824,15 @@ static inline void dot_row_q4_k_q8k_t(
     const block_q4_K* __restrict__ row_blocks,
     const block_q8_K* __restrict__ q8_t,
     int num_blocks,
-    float* __restrict__ out
+    float* __restrict__ out,
+    const uint8_t* __restrict__ blk_active = nullptr
 ) {
     const __m256i mask0f_256 = _mm256_set1_epi8(0x0F);
     float sumf[B];
     for (int i = 0; i < B; ++i) sumf[i] = 0.0f;
 
     for (int b = 0; b < num_blocks; ++b) {
+        if (blk_active && !blk_active[b]) continue;
         if (b + 2 < num_blocks) {
             _mm_prefetch(reinterpret_cast<const char*>(row_blocks + b + 2), _MM_HINT_T0);
         }
@@ -883,7 +888,8 @@ static inline void dot_row_q6_k_q8k_t(
     const block_q6_K* __restrict__ row_blocks,
     const block_q8_K* __restrict__ q8_t,
     int num_blocks,
-    float* __restrict__ out
+    float* __restrict__ out,
+    const uint8_t* __restrict__ blk_active = nullptr
 ) {
     const __m256i mask0f = _mm256_set1_epi8(0x0F);
     const __m256i mask03 = _mm256_set1_epi8(0x03);
@@ -891,6 +897,7 @@ static inline void dot_row_q6_k_q8k_t(
     for (int i = 0; i < B; ++i) sumf[i] = 0.0f;
 
     for (int b = 0; b < num_blocks; ++b) {
+        if (blk_active && !blk_active[b]) continue;
         if (b + 2 < num_blocks) {
             _mm_prefetch(reinterpret_cast<const char*>(row_blocks + b + 2), _MM_HINT_T0);
         }
@@ -958,13 +965,13 @@ static inline void dot_row_dispatch_q8k_t(
     const uint8_t* __restrict__ blk_active = nullptr
 ) {
     if (dtype == 10) {
-        dot_row_q2_k_q8k_t<B>(static_cast<const block_q2_K*>(w_ptr) + static_cast<size_t>(row) * num_blocks, q8_t, num_blocks, out);
+        dot_row_q2_k_q8k_t<B>(static_cast<const block_q2_K*>(w_ptr) + static_cast<size_t>(row) * num_blocks, q8_t, num_blocks, out, blk_active);
     } else if (dtype == 11) {
         dot_row_q3_k_q8k_t<B>(static_cast<const block_q3_K*>(w_ptr) + static_cast<size_t>(row) * num_blocks, q8_t, num_blocks, out, blk_active);
     } else if (dtype == 12) {
-        dot_row_q4_k_q8k_t<B>(static_cast<const block_q4_K*>(w_ptr) + static_cast<size_t>(row) * num_blocks, q8_t, num_blocks, out);
+        dot_row_q4_k_q8k_t<B>(static_cast<const block_q4_K*>(w_ptr) + static_cast<size_t>(row) * num_blocks, q8_t, num_blocks, out, blk_active);
     } else if (dtype == 14) {
-        dot_row_q6_k_q8k_t<B>(static_cast<const block_q6_K*>(w_ptr) + static_cast<size_t>(row) * num_blocks, q8_t, num_blocks, out);
+        dot_row_q6_k_q8k_t<B>(static_cast<const block_q6_K*>(w_ptr) + static_cast<size_t>(row) * num_blocks, q8_t, num_blocks, out, blk_active);
     } else {
         for (int i = 0; i < B; ++i) out[i] = 0.0f;
     }
@@ -3151,6 +3158,20 @@ struct LayerDescC {
     int32_t active;
 };
 
+struct ParticleLayerDescC {
+    const float* u_proj;     // [rank * d_model]
+    const float* v_proj;     // [n_clusters * rank]
+    const float* v_bias;     // [n_clusters] (optional)
+    const int32_t* perm;     // [d_ffn] optional co-activation neuron permutation
+    int32_t rank;
+    int32_t n_clusters;
+    int32_t cluster_size;
+    float min_keep_frac;
+    float max_keep_frac;
+    float energy_keep;
+    int32_t active;
+};
+
 struct UnifiedScratch {
     std::vector<float> x_norm;
     std::vector<float> q_batch;
@@ -3161,10 +3182,14 @@ struct UnifiedScratch {
     std::vector<float> act_batch;
     std::vector<block_q8_K> q8_t;
     std::vector<uint8_t> blk_active;
+    std::vector<uint8_t> row_active;
+    std::vector<float> p_rank;
+    std::vector<float> p_scores;
+    std::vector<int> p_order;
     std::vector<float> cos_tab;
     std::vector<float> sin_tab;
 
-    void ensure(int batch_size, int max_tile, int d_model, int q_dim, int kv_dim, int d_ffn, int half_dim) {
+    void ensure(int batch_size, int max_tile, int d_model, int q_dim, int kv_dim, int d_ffn, int half_dim, int max_rank = 128, int max_clusters = 512) {
         size_t need_xn = static_cast<size_t>(max_tile) * d_model;
         if (x_norm.size() < need_xn) x_norm.resize(need_xn);
         size_t need_q = static_cast<size_t>(max_tile) * q_dim;
@@ -3181,6 +3206,11 @@ struct UnifiedScratch {
         size_t need_q8 = static_cast<size_t>(max_blocks) * max_tile;
         if (q8_t.size() < need_q8) q8_t.resize(need_q8);
         if (blk_active.size() < static_cast<size_t>(max_blocks)) blk_active.resize(max_blocks);
+        if (row_active.size() < static_cast<size_t>(d_ffn)) row_active.resize(d_ffn);
+        size_t need_pr = static_cast<size_t>(max_tile) * max_rank;
+        if (p_rank.size() < need_pr) p_rank.resize(need_pr);
+        if (p_scores.size() < static_cast<size_t>(max_clusters)) p_scores.resize(max_clusters);
+        if (p_order.size() < static_cast<size_t>(max_clusters)) p_order.resize(max_clusters);
         size_t need_rope = static_cast<size_t>(batch_size) * half_dim;
         if (cos_tab.size() < need_rope) cos_tab.resize(need_rope);
         if (sin_tab.size() < need_rope) sin_tab.resize(need_rope);
@@ -3188,6 +3218,97 @@ struct UnifiedScratch {
 };
 
 } // extern "C"
+
+static inline float dot_f32_avx2(const float* __restrict__ a, const float* __restrict__ b, int n) {
+    __m256 acc = _mm256_setzero_ps();
+    int i = 0;
+    for (; i + 7 < n; i += 8) {
+        __m256 va = _mm256_loadu_ps(a + i);
+        __m256 vb = _mm256_loadu_ps(b + i);
+        acc = _mm256_fmadd_ps(va, vb, acc);
+    }
+    alignas(32) float tmp[8];
+    _mm256_store_ps(tmp, acc);
+    float s = tmp[0] + tmp[1] + tmp[2] + tmp[3] + tmp[4] + tmp[5] + tmp[6] + tmp[7];
+    for (; i < n; ++i) s += a[i] * b[i];
+    return s;
+}
+
+static inline int select_active_particle_rows(
+    const ParticleLayerDescC& pd,
+    const float* x_norm,
+    int B,
+    int d_model,
+    int d_ffn,
+    UnifiedScratch& sc
+) {
+    const int R = pd.rank;
+    const int C = pd.n_clusters;
+    const int CS = pd.cluster_size;
+    if (static_cast<int>(sc.p_rank.size()) < B * R) sc.p_rank.resize(static_cast<size_t>(B) * R);
+    if (static_cast<int>(sc.p_scores.size()) < C) sc.p_scores.resize(C);
+    if (static_cast<int>(sc.p_order.size()) < C) sc.p_order.resize(C);
+
+    for (int i = 0; i < B; ++i) {
+        const float* xi = x_norm + static_cast<size_t>(i) * d_model;
+        float* ri = sc.p_rank.data() + static_cast<size_t>(i) * R;
+        #pragma omp parallel for schedule(static) if (R >= 32)
+        for (int r = 0; r < R; ++r) {
+            ri[r] = dot_f32_avx2(pd.u_proj + static_cast<size_t>(r) * d_model, xi, d_model);
+        }
+    }
+
+    float total_score = 0.0f;
+    for (int c = 0; c < C; ++c) {
+        const float* vc = pd.v_proj + static_cast<size_t>(c) * R;
+        const float vb = pd.v_bias ? pd.v_bias[c] : 0.0f;
+        float best = 0.0f;
+        for (int i = 0; i < B; ++i) {
+            const float* ri = sc.p_rank.data() + static_cast<size_t>(i) * R;
+            float s = vb;
+            for (int r = 0; r < R; ++r) s += vc[r] * ri[r];
+            if (s > best) best = s;
+        }
+        sc.p_scores[c] = best;
+        sc.p_order[c] = c;
+        total_score += best;
+    }
+
+    int k_min = static_cast<int>(std::ceil(pd.min_keep_frac * static_cast<float>(C)));
+    int k_max = static_cast<int>(std::ceil(pd.max_keep_frac * static_cast<float>(C)));
+    if (k_min < 1) k_min = 1;
+    if (k_max > C) k_max = C;
+    if (k_max < k_min) k_max = k_min;
+
+    std::partial_sort(
+        sc.p_order.begin(),
+        sc.p_order.begin() + k_max,
+        sc.p_order.begin() + C,
+        [&](int a, int b) { return sc.p_scores[a] > sc.p_scores[b]; }
+    );
+
+    memset(sc.row_active.data(), 0, static_cast<size_t>(d_ffn));
+    const float target = pd.energy_keep * total_score;
+    float cum = 0.0f;
+    int kept_clusters = 0;
+    for (int idx = 0; idx < k_max; ++idx) {
+        const int c = sc.p_order[idx];
+        const int row_start = c * CS;
+        const int row_end = (row_start + CS < d_ffn) ? (row_start + CS) : d_ffn;
+        if (pd.perm) {
+            for (int r = row_start; r < row_end; ++r) {
+                const int mapped = pd.perm[r];
+                if (mapped >= 0 && mapped < d_ffn) sc.row_active[mapped] = 1;
+            }
+        } else {
+            for (int r = row_start; r < row_end; ++r) sc.row_active[r] = 1;
+        }
+        cum += sc.p_scores[c];
+        kept_clusters++;
+        if (kept_clusters >= k_min && total_score > 1e-6f && cum >= target) break;
+    }
+    return kept_clusters * CS;
+}
 
 template <int B>
 static void unified_run_layer_tile(
@@ -3206,7 +3327,9 @@ static void unified_run_layer_tile(
     int d_ffn,
     float eps,
     float gate_threshold,
-    UnifiedScratch& sc
+    UnifiedScratch& sc,
+    const ParticleLayerDescC* p_desc = nullptr,
+    uint64_t* stats_out = nullptr
 ) {
     const int q_dim = n_heads * head_dim;
     const int kv_dim = n_kv_heads * head_dim;
@@ -3358,36 +3481,76 @@ static void unified_run_layer_tile(
             }
         }
 
-        // 5. Sequential DRAM-Streaming Gate -> Sparse Up + SwiGLU (Reuses 1 Q8_K quant)
+        const bool use_particle_mask = (
+            p_desc && p_desc->active && p_desc->u_proj && p_desc->v_proj &&
+            p_desc->rank > 0 && p_desc->n_clusters > 0 && p_desc->cluster_size > 0
+        );
+
+        // 5. Sequential DRAM-Streaming Gate -> Sparse Up + SwiGLU (or Core-Routed Particle FFN)
         if (lw.gate_ptr && lw.up_ptr) {
             quantize_batch_q8_K_transposed(sc.x_norm.data(), d_model, B, sc.q8_t.data(), nullptr);
-            #pragma omp parallel for schedule(static)
-            for (int row = 0; row < d_ffn; ++row) {
-                float g[B];
-                dot_row_dispatch_q8k_t<B>(lw.gate_ptr, lw.gate_dt, row, sc.q8_t.data(), nb_model, g);
-                for (int i = 0; i < B; ++i) sc.gate_buf[static_cast<size_t>(i) * d_ffn + row] = g[i];
-            }
-            #pragma omp parallel for schedule(static)
-            for (int row = 0; row < d_ffn; ++row) {
-                float g[B];
-                float g_max = -1e30f;
-                for (int i = 0; i < B; ++i) {
-                    float gv = sc.gate_buf[static_cast<size_t>(i) * d_ffn + row];
-                    g[i] = gv;
-                    if (gv > g_max) g_max = gv;
+            if (use_particle_mask) {
+                const int kept_rows = select_active_particle_rows(*p_desc, sc.x_norm.data(), B, d_model, d_ffn, sc);
+                if (stats_out) {
+                    stats_out[0] += static_cast<uint64_t>(kept_rows) * B;
+                    stats_out[1] += static_cast<uint64_t>(d_ffn) * B;
                 }
-                if (g_max < gate_threshold) {
-                    for (int i = 0; i < B; ++i) sc.act_batch[static_cast<size_t>(i) * d_ffn + row] = 0.0f;
-                    continue;
+                #pragma omp parallel for schedule(guided)
+                for (int row = 0; row < d_ffn; ++row) {
+                    if (!sc.row_active[row]) {
+                        for (int i = 0; i < B; ++i) sc.act_batch[static_cast<size_t>(i) * d_ffn + row] = 0.0f;
+                        continue;
+                    }
+                    float g[B];
+                    dot_row_dispatch_q8k_t<B>(lw.gate_ptr, lw.gate_dt, row, sc.q8_t.data(), nb_model, g);
+                    float g_max = -1e30f;
+                    for (int i = 0; i < B; ++i) {
+                        if (g[i] > g_max) g_max = g[i];
+                    }
+                    if (g_max < gate_threshold) {
+                        for (int i = 0; i < B; ++i) sc.act_batch[static_cast<size_t>(i) * d_ffn + row] = 0.0f;
+                        continue;
+                    }
+                    float u[B];
+                    dot_row_dispatch_q8k_t<B>(lw.up_ptr, lw.up_dt, row, sc.q8_t.data(), nb_model, u);
+                    for (int i = 0; i < B; ++i) {
+                        if (g[i] < gate_threshold) {
+                            sc.act_batch[static_cast<size_t>(i) * d_ffn + row] = 0.0f;
+                        } else {
+                            const float silu = g[i] / (1.0f + std::exp(-g[i]));
+                            sc.act_batch[static_cast<size_t>(i) * d_ffn + row] = silu * u[i];
+                        }
+                    }
                 }
-                float u[B];
-                dot_row_dispatch_q8k_t<B>(lw.up_ptr, lw.up_dt, row, sc.q8_t.data(), nb_model, u);
-                for (int i = 0; i < B; ++i) {
-                    if (g[i] < gate_threshold) {
-                        sc.act_batch[static_cast<size_t>(i) * d_ffn + row] = 0.0f;
-                    } else {
-                        const float silu = g[i] / (1.0f + std::exp(-g[i]));
-                        sc.act_batch[static_cast<size_t>(i) * d_ffn + row] = silu * u[i];
+            } else {
+                #pragma omp parallel for schedule(static)
+                for (int row = 0; row < d_ffn; ++row) {
+                    float g[B];
+                    dot_row_dispatch_q8k_t<B>(lw.gate_ptr, lw.gate_dt, row, sc.q8_t.data(), nb_model, g);
+                    for (int i = 0; i < B; ++i) sc.gate_buf[static_cast<size_t>(i) * d_ffn + row] = g[i];
+                }
+                #pragma omp parallel for schedule(static)
+                for (int row = 0; row < d_ffn; ++row) {
+                    float g[B];
+                    float g_max = -1e30f;
+                    for (int i = 0; i < B; ++i) {
+                        float gv = sc.gate_buf[static_cast<size_t>(i) * d_ffn + row];
+                        g[i] = gv;
+                        if (gv > g_max) g_max = gv;
+                    }
+                    if (g_max < gate_threshold) {
+                        for (int i = 0; i < B; ++i) sc.act_batch[static_cast<size_t>(i) * d_ffn + row] = 0.0f;
+                        continue;
+                    }
+                    float u[B];
+                    dot_row_dispatch_q8k_t<B>(lw.up_ptr, lw.up_dt, row, sc.q8_t.data(), nb_model, u);
+                    for (int i = 0; i < B; ++i) {
+                        if (g[i] < gate_threshold) {
+                            sc.act_batch[static_cast<size_t>(i) * d_ffn + row] = 0.0f;
+                        } else {
+                            const float silu = g[i] / (1.0f + std::exp(-g[i]));
+                            sc.act_batch[static_cast<size_t>(i) * d_ffn + row] = silu * u[i];
+                        }
                     }
                 }
             }
@@ -3395,7 +3558,7 @@ static void unified_run_layer_tile(
 
         // 6. Block-Sparse Down Projection + Direct In-Place Residual Add
         if (lw.down_ptr) {
-            uint8_t* active_mask = (gate_threshold > -1e8f) ? sc.blk_active.data() : nullptr;
+            uint8_t* active_mask = (use_particle_mask || gate_threshold > -1e8f) ? sc.blk_active.data() : nullptr;
             quantize_batch_q8_K_transposed(sc.act_batch.data(), d_ffn, B, sc.q8_t.data(), active_mask);
             #pragma omp parallel for schedule(static)
             for (int row = 0; row < d_model; ++row) {
@@ -3416,8 +3579,9 @@ extern "C" {
  * Runs all active layers in ONE C++ call using pre-allocated persistent workspace and
  * block-transposed Q8_K integer SIMD kernels, eliminating all Python/ctypes/malloc overhead.
  */
-EXPORT_API void unified_forward_layers_avx2(
+static void unified_forward_layers_impl(
     const LayerDescC* layers,
+    const ParticleLayerDescC* p_layers,
     int num_layers,
     float* __restrict__ x_batch,
     float* __restrict__ k_cache,
@@ -3432,7 +3596,8 @@ EXPORT_API void unified_forward_layers_avx2(
     int d_ffn,
     float eps,
     float freq_base,
-    float gate_threshold
+    float gate_threshold,
+    uint64_t* stats_out
 ) {
     if (!layers || num_layers <= 0 || batch_size <= 0) return;
 
@@ -3463,6 +3628,7 @@ EXPORT_API void unified_forward_layers_avx2(
     for (int l = 0; l < num_layers; ++l) {
         const LayerDescC& lw = layers[l];
         if (!lw.active) continue;
+        const ParticleLayerDescC* pd = p_layers ? &p_layers[l] : nullptr;
         float* k_layer = k_cache + static_cast<size_t>(l) * kv_layer_stride;
         float* v_layer = v_cache + static_cast<size_t>(l) * kv_layer_stride;
 
@@ -3474,17 +3640,67 @@ EXPORT_API void unified_forward_layers_avx2(
             const int tile_pos = start_pos + b_start;
 
             switch (cur_b) {
-                case 1: unified_run_layer_tile<1>(lw, x_tile, k_layer, v_layer, cos_tile, sin_tile, tile_pos, max_ctx, d_model, num_heads, num_kv_heads, head_dim, d_ffn, eps, gate_threshold, sc); break;
-                case 2: unified_run_layer_tile<2>(lw, x_tile, k_layer, v_layer, cos_tile, sin_tile, tile_pos, max_ctx, d_model, num_heads, num_kv_heads, head_dim, d_ffn, eps, gate_threshold, sc); break;
-                case 3: unified_run_layer_tile<3>(lw, x_tile, k_layer, v_layer, cos_tile, sin_tile, tile_pos, max_ctx, d_model, num_heads, num_kv_heads, head_dim, d_ffn, eps, gate_threshold, sc); break;
-                case 4: unified_run_layer_tile<4>(lw, x_tile, k_layer, v_layer, cos_tile, sin_tile, tile_pos, max_ctx, d_model, num_heads, num_kv_heads, head_dim, d_ffn, eps, gate_threshold, sc); break;
-                case 5: unified_run_layer_tile<5>(lw, x_tile, k_layer, v_layer, cos_tile, sin_tile, tile_pos, max_ctx, d_model, num_heads, num_kv_heads, head_dim, d_ffn, eps, gate_threshold, sc); break;
-                case 6: unified_run_layer_tile<6>(lw, x_tile, k_layer, v_layer, cos_tile, sin_tile, tile_pos, max_ctx, d_model, num_heads, num_kv_heads, head_dim, d_ffn, eps, gate_threshold, sc); break;
-                case 7: unified_run_layer_tile<7>(lw, x_tile, k_layer, v_layer, cos_tile, sin_tile, tile_pos, max_ctx, d_model, num_heads, num_kv_heads, head_dim, d_ffn, eps, gate_threshold, sc); break;
-                case 8: unified_run_layer_tile<8>(lw, x_tile, k_layer, v_layer, cos_tile, sin_tile, tile_pos, max_ctx, d_model, num_heads, num_kv_heads, head_dim, d_ffn, eps, gate_threshold, sc); break;
+                case 1: unified_run_layer_tile<1>(lw, x_tile, k_layer, v_layer, cos_tile, sin_tile, tile_pos, max_ctx, d_model, num_heads, num_kv_heads, head_dim, d_ffn, eps, gate_threshold, sc, pd, stats_out); break;
+                case 2: unified_run_layer_tile<2>(lw, x_tile, k_layer, v_layer, cos_tile, sin_tile, tile_pos, max_ctx, d_model, num_heads, num_kv_heads, head_dim, d_ffn, eps, gate_threshold, sc, pd, stats_out); break;
+                case 3: unified_run_layer_tile<3>(lw, x_tile, k_layer, v_layer, cos_tile, sin_tile, tile_pos, max_ctx, d_model, num_heads, num_kv_heads, head_dim, d_ffn, eps, gate_threshold, sc, pd, stats_out); break;
+                case 4: unified_run_layer_tile<4>(lw, x_tile, k_layer, v_layer, cos_tile, sin_tile, tile_pos, max_ctx, d_model, num_heads, num_kv_heads, head_dim, d_ffn, eps, gate_threshold, sc, pd, stats_out); break;
+                case 5: unified_run_layer_tile<5>(lw, x_tile, k_layer, v_layer, cos_tile, sin_tile, tile_pos, max_ctx, d_model, num_heads, num_kv_heads, head_dim, d_ffn, eps, gate_threshold, sc, pd, stats_out); break;
+                case 6: unified_run_layer_tile<6>(lw, x_tile, k_layer, v_layer, cos_tile, sin_tile, tile_pos, max_ctx, d_model, num_heads, num_kv_heads, head_dim, d_ffn, eps, gate_threshold, sc, pd, stats_out); break;
+                case 7: unified_run_layer_tile<7>(lw, x_tile, k_layer, v_layer, cos_tile, sin_tile, tile_pos, max_ctx, d_model, num_heads, num_kv_heads, head_dim, d_ffn, eps, gate_threshold, sc, pd, stats_out); break;
+                case 8: unified_run_layer_tile<8>(lw, x_tile, k_layer, v_layer, cos_tile, sin_tile, tile_pos, max_ctx, d_model, num_heads, num_kv_heads, head_dim, d_ffn, eps, gate_threshold, sc, pd, stats_out); break;
             }
         }
     }
+}
+
+EXPORT_API void unified_forward_layers_avx2(
+    const LayerDescC* layers,
+    int num_layers,
+    float* __restrict__ x_batch,
+    float* __restrict__ k_cache,
+    float* __restrict__ v_cache,
+    int batch_size,
+    int start_pos,
+    int max_ctx,
+    int d_model,
+    int num_heads,
+    int num_kv_heads,
+    int head_dim,
+    int d_ffn,
+    float eps,
+    float freq_base,
+    float gate_threshold
+) {
+    unified_forward_layers_impl(
+        layers, nullptr, num_layers, x_batch, k_cache, v_cache, batch_size, start_pos, max_ctx,
+        d_model, num_heads, num_kv_heads, head_dim, d_ffn, eps, freq_base, gate_threshold, nullptr
+    );
+}
+
+EXPORT_API void unified_forward_layers_particle_avx2(
+    const LayerDescC* layers,
+    const ParticleLayerDescC* p_layers,
+    int num_layers,
+    float* __restrict__ x_batch,
+    float* __restrict__ k_cache,
+    float* __restrict__ v_cache,
+    int batch_size,
+    int start_pos,
+    int max_ctx,
+    int d_model,
+    int num_heads,
+    int num_kv_heads,
+    int head_dim,
+    int d_ffn,
+    float eps,
+    float freq_base,
+    float gate_threshold,
+    uint64_t* stats_out
+) {
+    unified_forward_layers_impl(
+        layers, p_layers, num_layers, x_batch, k_cache, v_cache, batch_size, start_pos, max_ctx,
+        d_model, num_heads, num_kv_heads, head_dim, d_ffn, eps, freq_base, gate_threshold, stats_out
+    );
 }
 
 }
