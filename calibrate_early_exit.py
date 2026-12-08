@@ -28,12 +28,12 @@ from core.unified_model import UnifiedForwardEngine
 from core.usage_tiers import TieredEmbeddingCache, UsageTierEngine
 
 CALIB_PROMPTS: List[str] = [
-    "<|im_start|>user\nWrite a Python binary search function with edge cases<|im_end|>\n<|im_start|>assistant\n```python\ndef binary_search(arr, target):\n    if not arr:\n        return -1\n    low, high = 0, len(arr) - 1\n    while low <= high:\n        mid = (low + high) // 2\n        if arr[mid] == target:\n            return mid\n        elif arr[mid] < target:\n            low = mid + 1\n        else:\n            high = mid - 1\n    return -1\n```",
-    "<|im_start|>user\nWrite Python quicksort<|im_end|>\n<|im_start|>assistant\n```python\ndef quicksort(arr):\n    if len(arr) <= 1:\n        return arr\n    pivot = arr[0]\n    less = [x for x in arr[1:] if x <= pivot]\n    more = [x for x in arr[1:] if x > pivot]\n    return quicksort(less) + [pivot] + quicksort(more)\n```",
-    "<|im_start|>user\nWrite an async JavaScript function to fetch JSON with timeout<|im_end|>\n<|im_start|>assistant\n```javascript\nasync function fetchJson(url, timeoutMs = 5000) {\n  const controller = new AbortController();\n  const id = setTimeout(() => controller.abort(), timeoutMs);\n  try {\n    const res = await fetch(url, { signal: controller.signal });\n    if (!res.ok) throw new Error(`HTTP ${res.status}`);\n    return await res.json();\n  } finally {\n    clearTimeout(id);\n  }\n}\n```",
-    "<|im_start|>user\nWrite a C++ function to reverse a singly linked list<|im_end|>\n<|im_start|>assistant\n```cpp\nstruct Node { int val; Node* next; };\nNode* reverseList(Node* head) {\n    Node* prev = nullptr;\n    Node* curr = head;\n    while (curr != nullptr) {\n        Node* nextTemp = curr->next;\n        curr->next = prev;\n        prev = curr;\n        curr = nextTemp;\n    }\n    return prev;\n}\n```",
-    "<|im_start|>user\nWrite a SQL query to find top 3 departments by average salary<|im_end|>\n<|im_start|>assistant\n```sql\nSELECT department_id, AVG(salary) AS avg_salary\nFROM employees\nGROUP BY department_id\nORDER BY avg_salary DESC\nLIMIT 3;\n```",
-    "<|im_start|>user\nExplain how hash tables handle collisions<|im_end|>\n<|im_start|>assistant\nHash tables resolve key collisions using either separate chaining with linked lists or open addressing with linear probing.",
+    "<|im_start|>user\nWrite a Python binary search function with edge cases<|im_end|>\n<|im_start|>assistant\n",
+    "<|im_start|>user\nWrite Python quicksort<|im_end|>\n<|im_start|>assistant\n",
+    "<|im_start|>user\nWrite an async JavaScript function to fetch JSON with timeout<|im_end|>\n<|im_start|>assistant\n",
+    "<|im_start|>user\nWrite a C++ function to reverse a singly linked list<|im_end|>\n<|im_start|>assistant\n",
+    "<|im_start|>user\nWrite a SQL query to find top 3 departments by average salary<|im_end|>\n<|im_start|>assistant\n",
+    "<|im_start|>user\nExplain how hash tables handle collisions<|im_end|>\n<|im_start|>assistant\n",
 ]
 
 
@@ -42,7 +42,7 @@ def calibrate_bridge(
     bridge_path: str = EARLY_EXIT_MODEL_PATH,
     threads: int = 8,
     target_precision: float = 0.92,
-    max_per_prompt: int = 48,
+    max_per_prompt: int = 44,
 ) -> float:
     os.environ["OMP_NUM_THREADS"] = str(threads)
     bridge = Part1EarlyExitBridge.load_checkpoint(bridge_path)
@@ -58,6 +58,7 @@ def calibrate_bridge(
 
     split_L = int(bridge.exit_layer)
     max_ctx = 512
+    eos_ids = {151643, 151645}
     logits_exit_all: List[torch.Tensor] = []
     match_flags_all: List[bool] = []
 
@@ -66,80 +67,76 @@ def calibrate_bridge(
 
     try:
         t0 = time.perf_counter()
-        for p_idx, text in enumerate(CALIB_PROMPTS):
-            ids = tok.encode(text)
-            if len(ids) < 20:
+        for p_idx, prompt_text in enumerate(CALIB_PROMPTS):
+            p_ids = tok.encode(prompt_text)
+            if len(p_ids) < 4:
                 continue
-            # Split into [user prompt prefix] + [assistant tokens to probe]
-            asst_tag = "<|im_start|>assistant\n"
-            cut = text.find(asst_tag)
-            prefix_ids = tok.encode(text[: cut + len(asst_tag)]) if cut >= 0 else ids[:8]
-            if len(prefix_ids) >= len(ids):
-                prefix_ids = ids[:8]
 
             k_cache = torch.zeros(eng.num_layers, max_ctx, eng.num_kv_heads * eng.head_dim, dtype=torch.float32)
             v_cache = torch.zeros(eng.num_layers, max_ctx, eng.num_kv_heads * eng.head_dim, dtype=torch.float32)
 
-            # Prefill prompt through all 48 layers
+            # Prefill user prompt + ChatML assistant header cleanly through all 48 layers
             for l in range(eng.num_layers):
                 eng._layer_descs[l].active = 1
-            eng._run_causal_layers_batch(prefix_ids, k_cache, v_cache, embed_cache, start_pos=0, max_ctx=max_ctx)
+            eng._run_causal_layers_batch(p_ids[:-1], k_cache, v_cache, embed_cache, start_pos=0, max_ctx=max_ctx)
 
-            # Evaluate assistant token stream up to max_per_prompt positions per prompt (batched per-part)
-            eval_toks = ids[len(prefix_ids) : min(len(ids) - 1, len(prefix_ids) + max_per_prompt)]
-            if not eval_toks:
-                continue
-            start_pos = len(prefix_ids)
+            cur_tok = p_ids[-1]
+            pos = len(p_ids) - 1
+            collected = 0
 
-            # Part 1 (0..23) over all eval_toks in 1 batched C++ sweep
-            for l in range(eng.num_layers):
-                eng._layer_descs[l].active = 1 if l < split_L else 0
-            X_p1 = eng._run_causal_layers_batch(eval_toks, k_cache, v_cache, embed_cache, start_pos=start_pos, max_ctx=max_ctx)
+            # Autoregressive 48L generation collecting real 24L bridge logits vs 48L ground truth
+            for _ in range(max_per_prompt):
+                if pos >= max_ctx - 1:
+                    break
 
-            # Part 2 (24..47) over the same eval_toks in 1 batched C++ sweep
-            X_p2 = X_p1.clone().contiguous()
-            for l in range(eng.num_layers):
-                eng._layer_descs[l].active = 0 if l < split_L else 1
-            eng.lib.unified_forward_layers_avx2(
-                eng._layer_descs,
-                eng.num_layers,
-                X_p2.data_ptr(),
-                k_cache.data_ptr(),
-                v_cache.data_ptr(),
-                len(eval_toks),
-                start_pos,
-                max_ctx,
-                eng.d_model,
-                eng.num_heads,
-                eng.num_kv_heads,
-                eng.head_dim,
-                eng.d_ffn,
-                ctypes.c_float(eng.eps),
-                ctypes.c_float(eng.freq_base),
-                ctypes.c_float(eng.gate_threshold),
-            )
-            for l in range(eng.num_layers):
-                eng._layer_descs[l].active = 1
+                for l in range(eng.num_layers):
+                    eng._layer_descs[l].active = 1 if l < split_L else 0
+                X_p1 = eng._run_causal_layers_batch([cur_tok], k_cache, v_cache, embed_cache, start_pos=pos, max_ctx=max_ctx)
 
-            with torch.no_grad():
-                H_exit_norm = bridge(X_p1).float().contiguous()
-
-            for i in range(len(eval_toks)):
-                # Ground-truth 48L argmax token
-                eng.lib.rms_norm_f32(X_p2[i].data_ptr(), eng.out_norm_ptr, x_norm_buf.data_ptr(), eng.d_model, ctypes.c_float(eng.eps))
-                eng._exec_gemv(eng.lm_head_ptr, x_norm_buf.data_ptr(), logits_buf.data_ptr(), eng.d_model, eng.vocab_size, eng.lm_head_dtype, mask_ptr=cold_ptr)
-                tok_48l = int(logits_buf.argmax().item())
-
-                # Part 1 Bridge logits
-                x_norm_buf.copy_(H_exit_norm[i])
+                with torch.no_grad():
+                    h_exit = bridge(X_p1).float().contiguous()
+                x_norm_buf.copy_(h_exit[0])
                 eng._exec_gemv(eng.lm_head_ptr, x_norm_buf.data_ptr(), logits_buf.data_ptr(), eng.d_model, eng.vocab_size, eng.lm_head_dtype, mask_ptr=cold_ptr)
                 lg_exit = torch.nan_to_num(logits_buf.clone(), nan=-1e4, posinf=20.0, neginf=-20.0)
                 tok_24l = int(lg_exit.argmax().item())
 
+                X_p2 = X_p1.clone().contiguous()
+                for l in range(eng.num_layers):
+                    eng._layer_descs[l].active = 0 if l < split_L else 1
+                eng.lib.unified_forward_layers_avx2(
+                    eng._layer_descs,
+                    eng.num_layers,
+                    X_p2.data_ptr(),
+                    k_cache.data_ptr(),
+                    v_cache.data_ptr(),
+                    1,
+                    pos,
+                    max_ctx,
+                    eng.d_model,
+                    eng.num_heads,
+                    eng.num_kv_heads,
+                    eng.head_dim,
+                    eng.d_ffn,
+                    ctypes.c_float(eng.eps),
+                    ctypes.c_float(eng.freq_base),
+                    ctypes.c_float(eng.gate_threshold),
+                )
+                eng.lib.rms_norm_f32(X_p2[0].data_ptr(), eng.out_norm_ptr, x_norm_buf.data_ptr(), eng.d_model, ctypes.c_float(eng.eps))
+                eng._exec_gemv(eng.lm_head_ptr, x_norm_buf.data_ptr(), logits_buf.data_ptr(), eng.d_model, eng.vocab_size, eng.lm_head_dtype, mask_ptr=cold_ptr)
+                tok_48l = int(logits_buf.argmax().item())
+
                 logits_exit_all.append(lg_exit.half().cpu())
                 match_flags_all.append(tok_24l == tok_48l)
+                collected += 1
 
-            print(f"[Calib] Prompt {p_idx + 1}/{len(CALIB_PROMPTS)}: {len(eval_toks)} positions collected ({time.perf_counter() - t0:.1f}s)", flush=True)
+                if tok_48l in eos_ids:
+                    break
+                cur_tok = tok_48l
+                pos += 1
+
+            for l in range(eng.num_layers):
+                eng._layer_descs[l].active = 1
+            print(f"[Calib] Prompt {p_idx + 1}/{len(CALIB_PROMPTS)}: {collected} real tokens collected ({time.perf_counter() - t0:.1f}s)", flush=True)
     finally:
         eng.close()
 
@@ -150,21 +147,20 @@ def calibrate_bridge(
 
     chosen_T = 2.0
     best_cov = -1.0
-    for step in range(10, 41):
-        cand_T = step / 10.0
+    for step in range(20, 61):
+        cand_T = step / 20.0
         probs = F.softmax(V_lg / cand_T, dim=-1)
         maxp = probs.max(dim=-1).values
         mask90 = maxp >= 0.90
         cov = float(mask90.float().mean().item())
         acc90 = float(V_ok[mask90].float().mean().item()) if mask90.any() else 1.0
-        if step % 2 == 0 or (acc90 >= target_precision and best_cov < 0):
-            print(f"  T={cand_T:.1f} | conf>=0.90 coverage={cov*100:5.1f}% | 48L precision={acc90*100:5.1f}%", flush=True)
+        if step % 4 == 0 or (mask90.any() and acc90 >= target_precision and best_cov < 0):
+            print(f"  T={cand_T:.2f} | conf>=0.90 coverage={cov*100:5.1f}% | 48L precision={acc90*100:5.1f}%", flush=True)
         if mask90.any() and acc90 >= target_precision and cov > best_cov:
             best_cov = cov
             chosen_T = cand_T
 
     if best_cov < 0:
-        # Pick highest precision T if target not strictly met
         chosen_T = 2.5
         best_cov = 0.0
 
@@ -179,7 +175,12 @@ def calibrate_bridge(
 
     bridge.calib_temperature.fill_(chosen_T)
     bridge.save_checkpoint(bridge_path, meta=meta)
-    print(f"[Done] Calibrated {bridge_path} -> calib_T={chosen_T:.1f} (cov@0.90={best_cov*100:.1f}%)")
+    if os.path.isdir("/kaggle/working"):
+        import shutil
+        out_bridge = "/kaggle/working/early_exit_part1_24l.pt"
+        if os.path.abspath(bridge_path) != os.path.abspath(out_bridge):
+            shutil.copy2(bridge_path, out_bridge)
+    print(f"[Done] Calibrated {bridge_path} -> calib_T={chosen_T:.2f} (cov@0.90={best_cov*100:.1f}%)")
     return chosen_T
 
 
@@ -189,7 +190,7 @@ def main() -> int:
     parser.add_argument("--bridge", type=str, default=EARLY_EXIT_MODEL_PATH)
     parser.add_argument("--threads", type=int, default=8)
     parser.add_argument("--target-prec", type=float, default=0.92)
-    parser.add_argument("--max-per-prompt", type=int, default=48)
+    parser.add_argument("--max-per-prompt", type=int, default=44)
     args = parser.parse_args()
     calibrate_bridge(
         args.myai,
