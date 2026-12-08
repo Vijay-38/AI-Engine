@@ -174,7 +174,8 @@ def extract_layer_ffn_samples(
             pick_by_dev.clear()
 
             with torch.inference_mode():
-                _ = model(input_ids=enc["input_ids"], attention_mask=enc["attention_mask"], use_cache=False)
+                base_model = getattr(model, "model", model)
+                _ = base_model(input_ids=enc["input_ids"], attention_mask=enc["attention_mask"], use_cache=False)
 
             collected += k_pick
             if collected >= samples_per_layer:
