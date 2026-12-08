@@ -118,15 +118,23 @@ def extract_layer_ffn_samples(
     layer_xn: List[List[torch.Tensor]] = [[] for _ in range(n_layers)]
     layer_act: List[List[torch.Tensor]] = [[] for _ in range(n_layers)]
     pick_indices: Optional[torch.Tensor] = None
+    pick_by_dev: Dict[torch.device, torch.Tensor] = {}
 
     hooks = []
+
+    def _get_idx(t: torch.Tensor) -> torch.Tensor:
+        idx_d = pick_by_dev.get(t.device)
+        if idx_d is None:
+            idx_d = pick_indices.to(t.device)
+            pick_by_dev[t.device] = idx_d
+        return idx_d
 
     def _make_mlp_pre_hook(l_idx: int):
         def _fn(_mod, inputs):
             if pick_indices is None or not inputs:
                 return
             x = inputs[0]  # (B, T, d_model)
-            flat = x.reshape(-1, x.size(-1))[pick_indices].detach().half().cpu()
+            flat = x.reshape(-1, x.size(-1))[_get_idx(x)].detach().half().cpu()
             layer_xn[l_idx].append(flat)
         return _fn
 
@@ -135,7 +143,7 @@ def extract_layer_ffn_samples(
             if pick_indices is None or not inputs:
                 return
             a = inputs[0]  # (B, T, d_ffn) = silu(gate) * up
-            flat = a.reshape(-1, a.size(-1))[pick_indices].detach().half().cpu()
+            flat = a.reshape(-1, a.size(-1))[_get_idx(a)].detach().half().cpu()
             layer_act[l_idx].append(flat)
         return _fn
 
@@ -162,7 +170,8 @@ def extract_layer_ffn_samples(
                 continue
             k_pick = min(len(valid_pos), batch_size * tokens_per_seq)
             chosen = rng.sample(valid_pos, k_pick)
-            pick_indices = torch.tensor(chosen, dtype=torch.long, device=dev)
+            pick_indices = torch.tensor(chosen, dtype=torch.long)
+            pick_by_dev.clear()
 
             with torch.inference_mode():
                 _ = model(input_ids=enc["input_ids"], attention_mask=enc["attention_mask"], use_cache=False)
