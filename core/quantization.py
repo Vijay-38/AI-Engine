@@ -1138,6 +1138,27 @@ def _get_native_gemv_lib():
                 ]
                 lib.unified_forward_layers_particle_avx2.restype = None
 
+            if hasattr(lib, "permute_rows_bytes"):
+                lib.permute_rows_bytes.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.c_void_p,
+                    ctypes.c_void_p,
+                    ctypes.c_int,
+                    ctypes.c_int64,
+                ]
+                lib.permute_rows_bytes.restype = None
+
+            if hasattr(lib, "permute_ffn_down_q3k_avx2"):
+                lib.permute_ffn_down_q3k_avx2.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.c_void_p,
+                    ctypes.c_void_p,
+                    ctypes.c_int,
+                    ctypes.c_int,
+                    ctypes.c_int,
+                ]
+                lib.permute_ffn_down_q3k_avx2.restype = None
+
             _cpp_gemv_lib = lib
         except Exception:
             _cpp_gemv_lib = None

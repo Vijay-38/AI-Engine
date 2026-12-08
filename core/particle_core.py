@@ -196,6 +196,7 @@ class ParticleCore14B(nn.Module):
         max_keep_frac: float = 0.50,
         energy_keep: float = 0.90,
         active_layers: Optional[List[bool]] = None,
+        apply_perm: bool = True,
     ):
         """Returns persistent ctypes array `(ParticleLayerDescC * num_layers)` + keeps tensors pinned."""
         descs = (ParticleLayerDescC * self.num_layers)()
@@ -205,7 +206,7 @@ class ParticleCore14B(nn.Module):
             u_t = router.u_proj.weight.detach().float().contiguous()   # (rank, d_model)
             v_t = router.v_proj.weight.detach().float().contiguous()   # (n_clusters, rank)
             b_t = router.v_proj.bias.detach().float().contiguous()     # (n_clusters,)
-            p_t = self.perm[l].detach().to(torch.int32).contiguous() if self.clustered else None
+            p_t = self.perm[l].detach().to(torch.int32).contiguous() if (self.clustered and apply_perm) else None
             self._c_buffers.append((u_t, v_t, b_t, p_t))
 
             is_on = True if active_layers is None else bool(active_layers[l])

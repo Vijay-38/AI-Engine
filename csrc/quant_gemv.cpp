@@ -3703,4 +3703,160 @@ EXPORT_API void unified_forward_layers_particle_avx2(
     );
 }
 
+static inline void quantize_block_q3_K(const float* __restrict__ x, block_q3_K* blk) {
+    float sub_dl[16];
+    float max_abs_dl = 0.0f;
+    for (int s = 0; s < 16; ++s) {
+        const float* xs = x + s * 16;
+        float amax = 0.0f;
+        for (int k = 0; k < 16; ++k) {
+            float av = std::fabs(xs[k]);
+            if (av > amax) amax = av;
+        }
+        if (amax < 1e-12f) {
+            sub_dl[s] = 0.0f;
+            continue;
+        }
+        const float cands[4] = {amax / 4.0f, amax / 3.5f, -amax / 4.0f, -amax / 3.5f};
+        float best_dl = cands[0];
+        float best_err = 1e30f;
+        for (int ci = 0; ci < 4; ++ci) {
+            float dl = cands[ci];
+            float inv = 1.0f / dl;
+            float err = 0.0f;
+            for (int k = 0; k < 16; ++k) {
+                int qv = static_cast<int>(std::round(xs[k] * inv));
+                if (qv < -4) qv = -4;
+                if (qv > 3) qv = 3;
+                float diff = xs[k] - dl * static_cast<float>(qv);
+                err += diff * diff;
+            }
+            if (err < best_err) {
+                best_err = err;
+                best_dl = dl;
+            }
+        }
+        sub_dl[s] = best_dl;
+        float adl = std::fabs(best_dl);
+        if (adl > max_abs_dl) max_abs_dl = adl;
+    }
+
+    memset(blk, 0, sizeof(block_q3_K));
+    if (max_abs_dl < 1e-12f) {
+        return;
+    }
+    const float d_est = max_abs_dl / 31.0f;
+    blk->d = ggml_fp32_to_fp16(d_est);
+    const float d_f16 = ggml_fp16_to_fp32(blk->d);
+    if (std::fabs(d_f16) < 1e-12f) {
+        return;
+    }
+
+    uint8_t s_u6[16];
+    float dl_q[16];
+    const float inv_d = 1.0f / d_f16;
+    for (int s = 0; s < 16; ++s) {
+        int isc = static_cast<int>(std::round(sub_dl[s] * inv_d));
+        if (isc < -32) isc = -32;
+        if (isc > 31) isc = 31;
+        s_u6[s] = static_cast<uint8_t>(isc + 32);
+        dl_q[s] = d_f16 * static_cast<float>(isc);
+    }
+
+    for (int b = 0; b < 4; ++b) {
+        blk->scales[b]     = (s_u6[b] & 0x0F) | ((s_u6[8 + b] & 0x0F) << 4);
+        blk->scales[b + 4] = (s_u6[4 + b] & 0x0F) | ((s_u6[12 + b] & 0x0F) << 4);
+        blk->scales[b + 8] = ((s_u6[b] >> 4) & 3) |
+                             (((s_u6[4 + b] >> 4) & 3) << 2) |
+                             (((s_u6[8 + b] >> 4) & 3) << 4) |
+                             (((s_u6[12 + b] >> 4) & 3) << 6);
+    }
+
+    int is = 0;
+    uint8_t m = 1;
+    uint8_t* q = blk->qs;
+    for (int n = 0; n < 256; n += 128) {
+        int shift = 0;
+        for (int j = 0; j < 4; ++j) {
+            const float dl1 = dl_q[is];
+            const float inv1 = (std::fabs(dl1) > 1e-12f) ? (1.0f / dl1) : 0.0f;
+            const float* w1 = x + is * 16;
+            is++;
+            for (int l = 0; l < 16; ++l) {
+                int qv = static_cast<int>(std::round(w1[l] * inv1));
+                if (qv < -4) qv = -4;
+                if (qv > 3) qv = 3;
+                uint8_t low2 = static_cast<uint8_t>(qv < 0 ? (qv + 4) : qv);
+                q[l] |= static_cast<uint8_t>((low2 & 3) << shift);
+                if (qv >= 0) blk->hmask[l] |= m;
+            }
+
+            const float dl2 = dl_q[is];
+            const float inv2 = (std::fabs(dl2) > 1e-12f) ? (1.0f / dl2) : 0.0f;
+            const float* w2 = x + is * 16;
+            is++;
+            for (int l = 0; l < 16; ++l) {
+                int qv = static_cast<int>(std::round(w2[l] * inv2));
+                if (qv < -4) qv = -4;
+                if (qv > 3) qv = 3;
+                uint8_t low2 = static_cast<uint8_t>(qv < 0 ? (qv + 4) : qv);
+                q[l + 16] |= static_cast<uint8_t>((low2 & 3) << shift);
+                if (qv >= 0) blk->hmask[l + 16] |= m;
+            }
+
+            shift += 2;
+            m <<= 1;
+        }
+        q += 32;
+    }
+}
+
+EXPORT_API void permute_rows_bytes(
+    const void* __restrict__ src,
+    void* __restrict__ dst,
+    const int32_t* __restrict__ perm,
+    int out_dim,
+    int64_t row_bytes
+) {
+    const uint8_t* sb = static_cast<const uint8_t*>(src);
+    uint8_t* db = static_cast<uint8_t*>(dst);
+    #pragma omp parallel for schedule(static)
+    for (int r = 0; r < out_dim; ++r) {
+        const int src_r = perm[r];
+        memcpy(db + static_cast<size_t>(r) * row_bytes, sb + static_cast<size_t>(src_r) * row_bytes, static_cast<size_t>(row_bytes));
+    }
+}
+
+EXPORT_API void permute_ffn_down_q3k_avx2(
+    const void* __restrict__ src,
+    void* __restrict__ dst,
+    const int32_t* __restrict__ perm,
+    int out_dim,
+    int in_dim,
+    int src_dtype
+) {
+    const uint8_t* sb = static_cast<const uint8_t*>(src);
+    block_q3_K* db = static_cast<block_q3_K*>(dst);
+    const int nb = in_dim / QK_K;
+    const int src_blk_bytes = get_ggml_block_bytes(src_dtype);
+    const size_t src_row_bytes = static_cast<size_t>(nb) * src_blk_bytes;
+
+    #pragma omp parallel for schedule(static)
+    for (int row = 0; row < out_dim; ++row) {
+        std::vector<float> tmp_in(in_dim);
+        std::vector<float> tmp_out(in_dim);
+        const uint8_t* row_src = sb + static_cast<size_t>(row) * src_row_bytes;
+        for (int b = 0; b < nb; ++b) {
+            dequantize_256(src_dtype, row_src + b * src_blk_bytes, tmp_in.data() + b * QK_K);
+        }
+        for (int j = 0; j < in_dim; ++j) {
+            tmp_out[j] = tmp_in[perm[j]];
+        }
+        block_q3_K* row_dst = db + static_cast<size_t>(row) * nb;
+        for (int b = 0; b < nb; ++b) {
+            quantize_block_q3_K(tmp_out.data() + b * QK_K, row_dst + b);
+        }
+    }
+}
+
 }

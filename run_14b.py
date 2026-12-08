@@ -319,6 +319,7 @@ def execute_unified_14b(
     particle_min_frac: float = 0.25,
     particle_max_frac: float = 0.50,
     particle_energy: float = 0.90,
+    temperature: float = 0.2,
 ):
     """
     Executes 14B directly from the Single-File Optimized Model Container (.myai).
@@ -400,6 +401,7 @@ def execute_unified_14b(
     for chunk in engine.stream_tokens_text(
         prompt,
         max_tokens=max_tokens,
+        temperature=temperature,
         tokenizer=tokenizer,
         eagle_bypass=eagle_bypass,
         fast_8tps=fast_8tps,
@@ -1482,6 +1484,7 @@ def main():
     parser.add_argument("--particle-min", type=float, default=0.25, help="Minimum FFN particle fraction per layer (default: 0.25)")
     parser.add_argument("--particle-max", type=float, default=0.50, help="Maximum FFN particle fraction per layer (default: 0.50)")
     parser.add_argument("--particle-energy", type=float, default=0.90, help="Cumulative predicted FFN energy mass to retain (default: 0.90)")
+    parser.add_argument("--temp", type=float, default=0.2, help="Sampling temperature for .myai runner (<= 0.2 greedy, default: 0.2)")
     args = parser.parse_args()
 
     # If --serve is passed, launch OpenAI-compatible REST server directly
@@ -1611,6 +1614,7 @@ def main():
                 particle_min_frac=args.particle_min,
                 particle_max_frac=args.particle_max,
                 particle_energy=args.particle_energy,
+                temperature=args.temp,
             )
             return
 
@@ -1642,6 +1646,7 @@ def main():
                     particle_min_frac=args.particle_min,
                     particle_max_frac=args.particle_max,
                     particle_energy=args.particle_energy,
+                    temperature=args.temp,
                 )
             except KeyboardInterrupt:
                 print(f"\n{Color.YELLOW}Interrupted. Exiting...{Color.RESET}\n")

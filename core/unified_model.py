@@ -1154,14 +1154,16 @@ class UnifiedForwardEngine:
                     and p_core.d_ffn == self.d_ffn
                 ):
                     self._particle_core = p_core
+                    disk_clustered = bool(self.model.hyperparams.get("ffn_particle_clustered", False))
                     self._particle_descs = p_core.build_c_descriptors(
                         min_keep_frac=particle_min_frac,
                         max_keep_frac=particle_max_frac,
                         energy_keep=particle_energy,
+                        apply_perm=(not disk_clustered),
                     )
                     print(
                         f"[Particles] Loaded Core Particle Router ({p_path}) | "
-                        f"clusters={p_core.n_clusters}x{p_core.cluster_size} rank={p_core.rank} clustered={p_core.clustered} | "
+                        f"clusters={p_core.n_clusters}x{p_core.cluster_size} rank={p_core.rank} disk_clustered={disk_clustered} | "
                         f"budget={particle_min_frac*100:.0f}%..{particle_max_frac*100:.0f}% (energy={particle_energy*100:.0f}%)"
                     )
                 elif p_core is None:
@@ -1311,6 +1313,7 @@ class UnifiedForwardEngine:
         # Layer 4 (Last): Remaining 14B full vocabulary (new/rare discoveries)
         prompt_context_locked = False
         generated_token_ids: List[int] = []
+        accumulated_chunks: List[str] = []
         learned_14b_snapshot: Set[int] = set(getattr(usage_engine, "learned_14b_set", set()))
         top_sorted_pool = []
         top_layer_pool: List[int] = []    # Tier 1: Top Layer (~32 hot words)
@@ -1449,15 +1452,18 @@ class UnifiedForwardEngine:
                         logits_buf[:n_b].add_(usage_bias[:n_b])
 
         def _apply_recent_penalties(extra_recent: Optional[List[int]] = None) -> None:
-            recent_penalties = []
+            # Never penalize token reuse inside code fences (preserves variable identifiers like low/key/greater).
+            if accumulated_chunks and "".join(accumulated_chunks).count("```") % 2 == 1:
+                return
+            recent_penalties: Set[int] = set()
             if generated_token_ids:
-                recent_penalties.extend(generated_token_ids[-32:])
+                recent_penalties.update(generated_token_ids[-32:])
             if extra_recent:
-                recent_penalties.extend(extra_recent)
+                recent_penalties.update(extra_recent)
             if recent_penalties:
                 for r_tid in recent_penalties:
                     if 0 <= r_tid < self.vocab_size:
-                        logits_buf[r_tid] -= 1.8
+                        logits_buf[r_tid] -= 0.35
 
         def _try_fast_tier12_accept(h_ptr: int, expected_tok: int, extra_recent: Optional[List[int]] = None) -> bool:
             if expected_tok < 0 or expected_tok >= self.vocab_size:
@@ -2067,7 +2073,7 @@ class UnifiedForwardEngine:
         yield chunk
 
         # Speculative Batch Sweeping with Step 3 Safety-Net Self-Healing
-        accumulated_chunks = [chunk]
+        accumulated_chunks.append(chunk)
         generated_token_ids.append(next_tok)
         curr_pos = last_pos + 1
         generated_count = 1
