@@ -38,6 +38,7 @@ from typing import Dict, List, Optional, Set, Tuple
 
 if os.path.isdir("/kaggle/temp") and "HF_HOME" not in os.environ:
     os.environ["HF_HOME"] = "/kaggle/temp/hf_cache"
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 import torch
 import torch.nn.functional as F
@@ -662,7 +663,7 @@ def heal_pruned_student(
     epochs: int = 3,
     lr: float = 1.5e-4,
     grad_accum: int = 8,
-    heal_batch_size: int = 4,
+    heal_batch_size: int = 2,
     lora_r: int = 64,
     lora_alpha: int = 128,
     kl_weight: float = 0.70,
@@ -779,7 +780,13 @@ def heal_pruned_student(
     steps_per_epoch = max(1, total_seqs // eff_step_seqs)
     total_opt_steps = max(1, epochs * steps_per_epoch)
 
-    optimizer = torch.optim.AdamW(trainable_0, lr=lr, weight_decay=0.01)
+    try:
+        import bitsandbytes as bnb  # type: ignore
+
+        optimizer = bnb.optim.AdamW8bit(trainable_0, lr=lr, weight_decay=0.01)
+        print("[Heal] Using bitsandbytes AdamW8bit optimizer (saves ~1.6 GB VRAM on GPU 0).", flush=True)
+    except Exception:
+        optimizer = torch.optim.AdamW(trainable_0, lr=lr, weight_decay=0.01)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=total_opt_steps, eta_min=lr * 0.1)
     scaler = torch.amp.GradScaler("cuda")
 
@@ -810,8 +817,10 @@ def heal_pruned_student(
             inp_t[bi, :L] = ids.to(t_dev, non_blocking=True)
             mask_t[bi, :L] = 1
 
+        base_lm = m_gpu.get_base_model() if hasattr(m_gpu, "get_base_model") else m_gpu
         with torch.amp.autocast("cuda", dtype=torch.float16):
-            out = m_gpu(input_ids=inp_t, attention_mask=mask_t, output_hidden_states=True, use_cache=False)
+            backbone_out = base_lm.model(input_ids=inp_t, attention_mask=mask_t, use_cache=False)
+            h_last = backbone_out.last_hidden_state
 
         total_l = torch.zeros((), dtype=torch.float32, device=t_dev)
         n_valid = 0
@@ -825,8 +834,10 @@ def heal_pruned_student(
             topk_probs = r["topk_probs"].float().to(t_dev, non_blocking=True)
             h_teacher = r["h_teacher"].float().to(t_dev, non_blocking=True)
 
-            logits_r = out.logits[bi, p_len - 1 : seq_len - 1, :].float()
-            h_s = out.hidden_states[-1][bi, p_len - 1 : seq_len - 1, :].float()
+            h_resp = h_last[bi, p_len - 1 : seq_len - 1, :]
+            with torch.amp.autocast("cuda", dtype=torch.float16):
+                logits_r = base_lm.lm_head(h_resp).float()
+            h_s = h_resp.float()
 
             log_p = F.log_softmax(logits_r, dim=-1)
             student_topk_logp = log_p.gather(dim=-1, index=topk_ids)
@@ -1085,7 +1096,7 @@ def main() -> int:
     parser.add_argument("--num-prompts", type=int, default=6000)
     parser.add_argument("--max-tokens", type=int, default=256)
     parser.add_argument("--gen-batch-size", type=int, default=8)
-    parser.add_argument("--heal-batch-size", type=int, default=4)
+    parser.add_argument("--heal-batch-size", type=int, default=2)
     parser.add_argument("--epochs", type=int, default=6)
     parser.add_argument("--lr", type=float, default=1.5e-4)
     parser.add_argument("--grad-accum", type=int, default=8)
