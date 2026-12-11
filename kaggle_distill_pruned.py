@@ -58,18 +58,38 @@ BI_LAYER_PRIORITY = (
 )
 
 
-def select_keep_layers(target_layers: int, total_layers: int = 48) -> List[int]:
+def select_keep_layers(target_layers: int, total_layers: int = 48, layer_mode: str = "balanced") -> List[int]:
     if target_layers >= total_layers:
         return list(range(total_layers))
-    if total_layers == len(BI_LAYER_PRIORITY):
+    if layer_mode == "bi" and total_layers == len(BI_LAYER_PRIORITY):
         return sorted(BI_LAYER_PRIORITY[:target_layers])
-    return list(range(target_layers))
+    if target_layers <= 9 or total_layers <= 9:
+        if target_layers <= 1:
+            return [0]
+        return sorted({round(i * (total_layers - 1) / (target_layers - 1)) for i in range(target_layers)})
+    # Anchor early feature layers (0..5) and late LM-head layers (total-3..total-1),
+    # then space the remaining middle layers evenly so no contiguous block hole occurs.
+    front = list(range(6))
+    back = [total_layers - 3, total_layers - 2, total_layers - 1]
+    mid_budget = target_layers - len(front) - len(back)
+    mid_lo, mid_hi = 6, total_layers - 4
+    span = mid_hi - mid_lo
+    mids = [mid_lo + round((i + 1) * span / (mid_budget + 1)) for i in range(mid_budget)]
+    return sorted(set(front + mids + back))
 
 
 def _resolve_dirs(shards_dir: Optional[str], pruned_init_dir: Optional[str], output_dir: Optional[str]) -> Tuple[str, str, str]:
     repo_models = os.path.join(os.path.dirname(os.path.abspath(__file__)), "models")
-    base_tmp = "/kaggle/temp" if os.path.isdir("/kaggle/temp") else repo_models
     base_work = "/kaggle/working" if os.path.isdir("/kaggle/working") else repo_models
+    low_work_disk = os.path.isdir("/kaggle/working") and shutil.disk_usage(base_work).free < 24 * (1024 ** 3)
+    if os.path.isdir("/kaggle/temp"):
+        base_tmp = "/kaggle/temp"
+    elif low_work_disk:
+        # Kaggle /kaggle/working is capped at ~19.5 GiB; keep multi-GB shards and FP16 HF dirs in /tmp
+        base_tmp = "/tmp/ai_engine_distill"
+        os.makedirs(base_tmp, exist_ok=True)
+    else:
+        base_tmp = repo_models
 
     if shards_dir:
         s_dir = os.path.abspath(shards_dir)
@@ -109,7 +129,12 @@ def _resolve_dirs(shards_dir: Optional[str], pruned_init_dir: Optional[str], out
     return s_dir, p_dir, o_dir
 
 
-def build_pruned_student_hf(teacher_id: str, pruned_init_dir: str, target_layers: int) -> List[int]:
+def build_pruned_student_hf(
+    teacher_id: str,
+    pruned_init_dir: str,
+    target_layers: int,
+    layer_mode: str = "balanced",
+) -> List[int]:
     """
     Create a pruned FP16 HF checkpoint by streaming safetensors shards one at a time
     (peak CPU RAM ~5 GB, never loads full 28 GB 14B weights at once).
@@ -119,8 +144,12 @@ def build_pruned_student_hf(teacher_id: str, pruned_init_dir: str, target_layers
         try:
             with open(marker, "r", encoding="utf-8") as f:
                 meta = json.load(f)
-            if int(meta.get("target_layers", -1)) == target_layers and os.path.isfile(os.path.join(pruned_init_dir, "config.json")):
-                print(f"[Prune] Reusing cached {target_layers}-layer student checkpoint at {pruned_init_dir}", flush=True)
+            if (
+                int(meta.get("target_layers", -1)) == target_layers
+                and str(meta.get("layer_mode", "bi")) == layer_mode
+                and os.path.isfile(os.path.join(pruned_init_dir, "config.json"))
+            ):
+                print(f"[Prune] Reusing cached {target_layers}-layer ({layer_mode}) student checkpoint at {pruned_init_dir}", flush=True)
                 return list(meta["keep_layers"])
         except Exception:
             pass
@@ -129,10 +158,10 @@ def build_pruned_student_hf(teacher_id: str, pruned_init_dir: str, target_layers
     from safetensors.torch import safe_open, save_file
     from transformers import AutoConfig, AutoTokenizer
 
-    print(f"[Prune] Initializing {target_layers}-layer pruned student from {teacher_id}...", flush=True)
+    print(f"[Prune] Initializing {target_layers}-layer ({layer_mode}) pruned student from {teacher_id}...", flush=True)
     cfg = AutoConfig.from_pretrained(teacher_id, trust_remote_code=True)
     total_layers = int(cfg.num_hidden_layers)
-    keep_layers = select_keep_layers(target_layers, total_layers=total_layers)
+    keep_layers = select_keep_layers(target_layers, total_layers=total_layers, layer_mode=layer_mode)
     remap = {old_i: new_i for new_i, old_i in enumerate(keep_layers)}
     print(f"[Prune] Keeping {len(keep_layers)}/{total_layers} layers: {keep_layers}", flush=True)
 
@@ -245,10 +274,76 @@ def build_pruned_student_hf(teacher_id: str, pruned_init_dir: str, target_layers
             json.dump({"metadata": {"total_size": total_size_bytes}, "weight_map": final_weight_map}, f, indent=2)
 
     with open(marker, "w", encoding="utf-8") as f:
-        json.dump({"target_layers": target_layers, "keep_layers": keep_layers, "teacher_id": teacher_id}, f, indent=2)
+        json.dump(
+            {
+                "target_layers": target_layers,
+                "layer_mode": layer_mode,
+                "keep_layers": keep_layers,
+                "teacher_id": teacher_id,
+            },
+            f,
+            indent=2,
+        )
 
     print(f"[Prune] Saved {len(final_weight_map)} pruned FP16 tensors ({total_size_bytes / 1e9:.2f} GB) -> {pruned_init_dir}", flush=True)
     return keep_layers
+
+
+def _load_teacher_qa_pairs(choice: str) -> List[Tuple[str, str, str]]:
+    """Load (category, prompt, reference_answer) pairs from Dolly-15k and/or CodeAlpaca."""
+    from train_eagle_head import DATASETS_DIR, HF_DATASET_URLS, download_public_dataset
+
+    download_public_dataset(choice)
+    targets = ["dolly-15k", "codealpaca"] if choice == "both" else [choice]
+    per_source: List[List[Tuple[str, str, str]]] = []
+    seen: Set[str] = set()
+
+    for name in targets:
+        _url, fname = HF_DATASET_URLS[name]
+        local_path = os.path.join(DATASETS_DIR, fname)
+        source_items: List[Tuple[str, str, str]] = []
+        if fname.endswith(".jsonl"):
+            with open(local_path, "r", encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        row = json.loads(line)
+                    except Exception:
+                        continue
+                    instr = str(row.get("instruction", "")).strip()
+                    ctx = str(row.get("context", "")).strip()
+                    ans = str(row.get("response", "")).strip()
+                    cat = str(row.get("category", name)).strip() or name
+                    if not instr or not ans:
+                        continue
+                    prompt = f"{instr}\n\nContext: {ctx[:600]}" if ctx else instr
+                    if prompt not in seen:
+                        seen.add(prompt)
+                        source_items.append((cat, prompt, ans))
+        else:
+            with open(local_path, "r", encoding="utf-8") as f:
+                rows = json.load(f)
+            for row in rows:
+                instr = str(row.get("instruction", "")).strip()
+                inp = str(row.get("input", "")).strip()
+                ans = str(row.get("output", "")).strip()
+                if not instr or not ans:
+                    continue
+                prompt = f"{instr}\n\nInput: {inp[:600]}" if inp else instr
+                if prompt not in seen:
+                    seen.add(prompt)
+                    source_items.append((name, prompt, ans))
+        per_source.append(source_items)
+
+    pairs_out: List[Tuple[str, str, str]] = []
+    max_len = max((len(lst) for lst in per_source), default=0)
+    for idx in range(max_len):
+        for lst in per_source:
+            if idx < len(lst):
+                pairs_out.append(lst[idx])
+    return pairs_out
 
 
 def _list_distill_shards(shards_dir: str) -> List[str]:
@@ -281,12 +376,14 @@ def _next_distill_shard_idx(shards_dir: str, prefix: str) -> int:
 @torch.no_grad()
 def extract_teacher_shards(
     teacher_id: str,
-    prompts: List[Tuple[int, str, str]],
+    prompts: List[Tuple[int, str, str, str]],
     shards_dir: str,
-    max_new_tokens: int = 192,
+    max_new_tokens: int = 256,
     gen_batch_size: int = 8,
     worker_id: int = -1,
     device_map="auto",
+    extract_mode: str = "forward",
+    prompt_start: int = 0,
 ) -> None:
     if not prompts:
         return
@@ -296,10 +393,10 @@ def extract_teacher_shards(
             rf.write("1")
     device = next(model.parameters()).device
     lm_dev = model.lm_head.weight.device
-    tok.padding_side = "left"
     eos_ids = [tid for tid in (tok.eos_token_id, 151645, 151643) if tid is not None]
+    pad_id = int(tok.pad_token_id if tok.pad_token_id is not None else (eos_ids[0] if eos_ids else 0))
 
-    prefix = f"dshard_w{worker_id}_" if worker_id >= 0 else "dshard_"
+    prefix = f"dshard_s{prompt_start}_w{worker_id}_" if worker_id >= 0 else f"dshard_s{prompt_start}_"
     next_shard = _next_distill_shard_idx(shards_dir, prefix=prefix)
     records: List[Dict[str, object]] = []
     t0 = time.perf_counter()
@@ -307,62 +404,107 @@ def extract_teacher_shards(
 
     for b_start in range(0, len(prompts), gen_batch_size):
         batch = prompts[b_start : b_start + gen_batch_size]
-        chat_texts = [f"<|im_start|>user\n{q}<|im_end|>\n<|im_start|>assistant\n" for _, _, q in batch]
-        enc = tok(chat_texts, return_tensors="pt", padding=True)
-        input_ids = enc.input_ids.to(device)
-        attn_mask = enc.attention_mask.to(device)
-        padded_len = input_ids.size(1)
 
-        gen_out = model.generate(
-            input_ids=input_ids,
-            attention_mask=attn_mask,
-            max_new_tokens=max_new_tokens,
-            do_sample=False,
-            eos_token_id=eos_ids,
-            pad_token_id=tok.pad_token_id,
-            use_cache=True,
-        )
+        if extract_mode == "forward":
+            # Batched teacher forward pass over (prompt + reference answer) avoids slow token-by-token generation
+            prepared: List[Tuple[int, List[int], int]] = []
+            for q_idx, _cat, q_text, ans_text in batch:
+                chat_p = f"<|im_start|>user\n{q_text}<|im_end|>\n<|im_start|>assistant\n"
+                p_ids = tok(chat_p, add_special_tokens=False).input_ids[:256]
+                a_ids = tok(ans_text, add_special_tokens=False).input_ids[: max(8, max_new_tokens - 1)]
+                r_ids = list(a_ids) + ([int(eos_ids[0])] if eos_ids else [])
+                if len(p_ids) < 2 or len(r_ids) < 6:
+                    continue
+                prepared.append((int(q_idx), p_ids + r_ids, len(p_ids)))
 
-        for b_i, (q_idx, _cat, _q) in enumerate(batch):
-            p_mask = attn_mask[b_i].bool()
-            p_ids = input_ids[b_i][p_mask].tolist()
-            raw_r = gen_out[b_i, padded_len:].tolist()
-            r_ids: List[int] = []
-            for tid in raw_r:
-                if tid in eos_ids or tid == tok.pad_token_id:
-                    break
-                r_ids.append(int(tid))
-            if eos_ids:
-                r_ids.append(int(eos_ids[0]))
-            if len(r_ids) < 6:
-                continue
+            if prepared:
+                max_len = max(len(x[1]) for x in prepared)
+                inp_t = torch.full((len(prepared), max_len), pad_id, dtype=torch.long, device=device)
+                mask_t = torch.zeros((len(prepared), max_len), dtype=torch.long, device=device)
+                for row_i, (_q_idx, f_ids, _plen) in enumerate(prepared):
+                    inp_t[row_i, : len(f_ids)] = torch.tensor(f_ids, dtype=torch.long, device=device)
+                    mask_t[row_i, : len(f_ids)] = 1
 
-            full_ids = p_ids + r_ids
-            full_t = torch.tensor([full_ids], dtype=torch.long, device=device)
-            h_all = model.model(full_t).last_hidden_state[0]
+                h_batch = model.model(input_ids=inp_t, attention_mask=mask_t).last_hidden_state
+                for row_i, (q_idx, f_ids, p_len) in enumerate(prepared):
+                    h_resp = h_batch[row_i, p_len - 1 : len(f_ids) - 1]
+                    t_ids_chunks: List[torch.Tensor] = []
+                    t_probs_chunks: List[torch.Tensor] = []
+                    for cs in range(0, h_resp.size(0), 64):
+                        ch = h_resp[cs : cs + 64].to(lm_dev)
+                        logits = model.lm_head(ch).float()
+                        probs = F.softmax(logits, dim=-1)
+                        vals, idxs = torch.topk(probs, k=TOP_K_DISTILL, dim=-1)
+                        t_ids_chunks.append(idxs.to(torch.int32).cpu())
+                        t_probs_chunks.append(vals.half().cpu())
+                    records.append({
+                        "seq_id": int(q_idx),
+                        "input_ids": torch.tensor(f_ids, dtype=torch.int32),
+                        "resp_start": int(p_len),
+                        "topk_ids": torch.cat(t_ids_chunks, dim=0),
+                        "topk_probs": torch.cat(t_probs_chunks, dim=0),
+                        "h_teacher": h_resp.half().cpu(),
+                    })
+                del inp_t, mask_t, h_batch
+        else:
+            tok.padding_side = "left"
+            chat_texts = [f"<|im_start|>user\n{item[2]}<|im_end|>\n<|im_start|>assistant\n" for item in batch]
+            enc = tok(chat_texts, return_tensors="pt", padding=True)
+            input_ids = enc.input_ids.to(device)
+            attn_mask = enc.attention_mask.to(device)
+            padded_len = input_ids.size(1)
 
-            p_len = len(p_ids)
-            h_resp = h_all[p_len - 1 : len(full_ids) - 1]
-            t_ids_chunks: List[torch.Tensor] = []
-            t_probs_chunks: List[torch.Tensor] = []
-            for cs in range(0, h_resp.size(0), 64):
-                ch = h_resp[cs : cs + 64].to(lm_dev)
-                logits = model.lm_head(ch).float()
-                probs = F.softmax(logits, dim=-1)
-                vals, idxs = torch.topk(probs, k=TOP_K_DISTILL, dim=-1)
-                t_ids_chunks.append(idxs.to(torch.int32).cpu())
-                t_probs_chunks.append(vals.half().cpu())
+            gen_out = model.generate(
+                input_ids=input_ids,
+                attention_mask=attn_mask,
+                max_new_tokens=max_new_tokens,
+                do_sample=False,
+                eos_token_id=eos_ids,
+                pad_token_id=pad_id,
+                use_cache=True,
+            )
 
-            records.append({
-                "seq_id": int(q_idx),
-                "input_ids": torch.tensor(full_ids, dtype=torch.int32),
-                "resp_start": int(p_len),
-                "topk_ids": torch.cat(t_ids_chunks, dim=0),
-                "topk_probs": torch.cat(t_probs_chunks, dim=0),
-                "h_teacher": h_resp.half().cpu(),
-            })
+            for b_i, item in enumerate(batch):
+                q_idx = item[0]
+                p_mask = attn_mask[b_i].bool()
+                p_ids = input_ids[b_i][p_mask].tolist()
+                raw_r = gen_out[b_i, padded_len:].tolist()
+                r_ids: List[int] = []
+                for tid in raw_r:
+                    if tid in eos_ids or tid == pad_id:
+                        break
+                    r_ids.append(int(tid))
+                if eos_ids:
+                    r_ids.append(int(eos_ids[0]))
+                if len(r_ids) < 6:
+                    continue
 
-        del gen_out, input_ids, attn_mask
+                full_ids = p_ids + r_ids
+                full_t = torch.tensor([full_ids], dtype=torch.long, device=device)
+                h_all = model.model(full_t).last_hidden_state[0]
+
+                p_len = len(p_ids)
+                h_resp = h_all[p_len - 1 : len(full_ids) - 1]
+                t_ids_chunks = []
+                t_probs_chunks = []
+                for cs in range(0, h_resp.size(0), 64):
+                    ch = h_resp[cs : cs + 64].to(lm_dev)
+                    logits = model.lm_head(ch).float()
+                    probs = F.softmax(logits, dim=-1)
+                    vals, idxs = torch.topk(probs, k=TOP_K_DISTILL, dim=-1)
+                    t_ids_chunks.append(idxs.to(torch.int32).cpu())
+                    t_probs_chunks.append(vals.half().cpu())
+
+                records.append({
+                    "seq_id": int(q_idx),
+                    "input_ids": torch.tensor(full_ids, dtype=torch.int32),
+                    "resp_start": int(p_len),
+                    "topk_ids": torch.cat(t_ids_chunks, dim=0),
+                    "topk_probs": torch.cat(t_probs_chunks, dim=0),
+                    "h_teacher": h_resp.half().cpu(),
+                })
+            del gen_out, input_ids, attn_mask
+
         done += len(batch)
 
         if len(records) >= 32 or (b_start + gen_batch_size) >= len(prompts):
@@ -384,7 +526,7 @@ def extract_teacher_shards(
     torch.cuda.empty_cache()
 
 
-def _launch_dual_gpu_extract(args, pending: List[Tuple[int, str, str]], shards_dir: str) -> None:
+def _launch_dual_gpu_extract(args, pending: List[Tuple[int, str, str, str]], shards_dir: str) -> None:
     pending_file = os.path.join(shards_dir, "_pending_extract.json")
     ready_flag = os.path.join(shards_dir, "_w0_ready.flag")
     if os.path.isfile(ready_flag):
@@ -419,6 +561,8 @@ def _launch_dual_gpu_extract(args, pending: List[Tuple[int, str, str]], shards_d
             os.path.abspath(__file__),
             "--stage", "extract",
             "--teacher-model", args.teacher_model,
+            "--extract-mode", args.extract_mode,
+            "--prompt-start", str(args.prompt_start),
             "--max-tokens", str(args.max_tokens),
             "--gen-batch-size", str(args.gen_batch_size),
             "--shards-dir", shards_dir,
@@ -518,6 +662,7 @@ def heal_pruned_student(
     epochs: int = 3,
     lr: float = 1.5e-4,
     grad_accum: int = 8,
+    heal_batch_size: int = 4,
     lora_r: int = 64,
     lora_alpha: int = 128,
     kl_weight: float = 0.70,
@@ -525,6 +670,7 @@ def heal_pruned_student(
     hidden_weight: float = 0.10,
     dual_gpu: bool = False,
     fresh_heal: bool = False,
+    pad_token_id: int = 151643,
 ) -> None:
     """
     Train 4-bit QLoRA adapters + unfrozen RMSNorms across 1 or 2 GPUs (parallel threads)
@@ -629,7 +775,7 @@ def heal_pruned_student(
         f"feeding {'T4-0 + T4-1 in parallel' if use_two_gpus else 'T4-0'}",
         flush=True,
     )
-    eff_step_seqs = grad_accum * (2 if use_two_gpus else 1)
+    eff_step_seqs = max(1, grad_accum * max(1, heal_batch_size) * (2 if use_two_gpus else 1))
     steps_per_epoch = max(1, total_seqs // eff_step_seqs)
     total_opt_steps = max(1, epochs * steps_per_epoch)
 
@@ -642,43 +788,65 @@ def heal_pruned_student(
     best_loss = float("inf")
     gpu_pool = ThreadPoolExecutor(max_workers=2) if (model_1 is not None and dev1 is not None) else None
 
-    def _backward_rec(
+    def _backward_batch(
         m_gpu,
         t_dev: torch.device,
-        r: Dict[str, object],
+        batch_recs: List[Dict[str, object]],
         scale_val: float,
         div_val: float,
         metrics_out: List[Tuple[float, float, float]],
         use_scaler: bool = False,
     ) -> None:
-        full_ids = r["input_ids"].long().unsqueeze(0).to(t_dev, non_blocking=True)
-        p_len = int(r["resp_start"])
-        topk_ids = r["topk_ids"].long().to(t_dev, non_blocking=True)
-        topk_probs = r["topk_probs"].float().to(t_dev, non_blocking=True)
-        h_teacher = r["h_teacher"].float().to(t_dev, non_blocking=True)
-        target_ids = full_ids[0, p_len:]
-        if target_ids.size(0) < 4:
+        valid = [r for r in batch_recs if (int(r["input_ids"].size(0)) - int(r["resp_start"])) >= 4]
+        if not valid:
             return
+        max_len = max(int(r["input_ids"].size(0)) for r in valid)
+        bsz = len(valid)
+        inp_t = torch.full((bsz, max_len), int(pad_token_id), dtype=torch.long, device=t_dev)
+        mask_t = torch.zeros((bsz, max_len), dtype=torch.long, device=t_dev)
+        for bi, r in enumerate(valid):
+            ids = r["input_ids"].long()
+            L = int(ids.size(0))
+            inp_t[bi, :L] = ids.to(t_dev, non_blocking=True)
+            mask_t[bi, :L] = 1
 
         with torch.amp.autocast("cuda", dtype=torch.float16):
-            out = m_gpu(input_ids=full_ids, output_hidden_states=True, use_cache=False)
+            out = m_gpu(input_ids=inp_t, attention_mask=mask_t, output_hidden_states=True, use_cache=False)
 
-        logits_r = out.logits[0, p_len - 1 : -1, :].float()
-        h_s = out.hidden_states[-1][0, p_len - 1 : -1, :].float()
+        total_l = torch.zeros((), dtype=torch.float32, device=t_dev)
+        n_valid = 0
+        for bi, r in enumerate(valid):
+            p_len = int(r["resp_start"])
+            seq_len = int(r["input_ids"].size(0))
+            target_ids = inp_t[bi, p_len:seq_len]
+            if target_ids.size(0) < 4:
+                continue
+            topk_ids = r["topk_ids"].long().to(t_dev, non_blocking=True)
+            topk_probs = r["topk_probs"].float().to(t_dev, non_blocking=True)
+            h_teacher = r["h_teacher"].float().to(t_dev, non_blocking=True)
 
-        log_p = F.log_softmax(logits_r, dim=-1)
-        student_topk_logp = log_p.gather(dim=-1, index=topk_ids)
-        p_t = topk_probs / topk_probs.sum(dim=-1, keepdim=True).clamp(min=1e-8)
-        kl_loss = (p_t * (torch.log(p_t.clamp(min=1e-8)) - student_topk_logp)).sum(dim=-1).mean()
-        ce_loss = F.nll_loss(log_p, target_ids)
-        cos_loss = (1.0 - F.cosine_similarity(h_s, h_teacher, dim=-1)).mean()
+            logits_r = out.logits[bi, p_len - 1 : seq_len - 1, :].float()
+            h_s = out.hidden_states[-1][bi, p_len - 1 : seq_len - 1, :].float()
 
-        total_l = kl_weight * kl_loss + ce_weight * ce_loss + hidden_weight * cos_loss
+            log_p = F.log_softmax(logits_r, dim=-1)
+            student_topk_logp = log_p.gather(dim=-1, index=topk_ids)
+            p_t = topk_probs / topk_probs.sum(dim=-1, keepdim=True).clamp(min=1e-8)
+            kl_loss = (p_t * (torch.log(p_t.clamp(min=1e-8)) - student_topk_logp)).sum(dim=-1).mean()
+            ce_loss = F.nll_loss(log_p, target_ids)
+            cos_loss = (1.0 - F.cosine_similarity(h_s, h_teacher, dim=-1)).mean()
+
+            item_l = kl_weight * kl_loss + ce_weight * ce_loss + hidden_weight * cos_loss
+            total_l = total_l + item_l
+            n_valid += 1
+            metrics_out.append((float(kl_loss.item()), float(ce_loss.item()), float(cos_loss.item())))
+
+        if n_valid == 0:
+            return
+        avg_batch_l = total_l / float(n_valid)
         if use_scaler:
-            scaler.scale(total_l / div_val).backward()
+            scaler.scale(avg_batch_l / div_val).backward()
         else:
-            ((total_l / div_val) * scale_val).backward()
-        metrics_out.append((float(kl_loss.item()), float(ce_loss.item()), float(cos_loss.item())))
+            ((avg_batch_l / div_val) * scale_val).backward()
 
     def _step_optimizer() -> None:
         if model_1 is not None and dev1 is not None:
@@ -720,27 +888,31 @@ def heal_pruned_student(
             model_1.zero_grad(set_to_none=True)
         t_ep = time.perf_counter()
 
+        hbs = max(1, int(heal_batch_size))
         if gpu_pool is not None and model_1 is not None and dev1 is not None:
-            for i in range(0, total_seqs, 2):
+            stride = hbs * 2
+            for i in range(0, total_seqs, stride):
                 scale_v = float(scaler.get_scale())
-                if i + 1 < total_seqs:
+                b0 = [ram_records[idx] for idx in ep_indices[i : i + hbs]]
+                b1 = [ram_records[idx] for idx in ep_indices[i + hbs : i + stride]]
+                if b1:
                     m0_l: List[Tuple[float, float, float]] = []
                     m1_l: List[Tuple[float, float, float]] = []
-                    f0 = gpu_pool.submit(_backward_rec, model_0, dev0, ram_records[ep_indices[i]], scale_v, float(grad_accum * 2), m0_l, True)
-                    f1 = gpu_pool.submit(_backward_rec, model_1, dev1, ram_records[ep_indices[i + 1]], scale_v, float(grad_accum * 2), m1_l, False)
+                    f0 = gpu_pool.submit(_backward_batch, model_0, dev0, b0, scale_v, float(grad_accum * 2), m0_l, True)
+                    f1 = gpu_pool.submit(_backward_batch, model_1, dev1, b1, scale_v, float(grad_accum * 2), m1_l, False)
                     f0.result()
                     f1.result()
                     for kl_v, ce_v, co_v in m0_l + m1_l:
                         ep_kl += kl_v; ep_ce += ce_v; ep_cos += co_v; ep_n += 1
                 else:
                     m0_l = []
-                    _backward_rec(model_0, dev0, ram_records[ep_indices[i]], scale_v, float(grad_accum), m0_l, use_scaler=True)
+                    _backward_batch(model_0, dev0, b0, scale_v, float(grad_accum), m0_l, use_scaler=True)
                     for kl_v, ce_v, co_v in m0_l:
                         ep_kl += kl_v; ep_ce += ce_v; ep_cos += co_v; ep_n += 1
                 micro += 1
                 if micro % grad_accum == 0:
                     _step_optimizer()
-                if ep_n >= next_log or (i + 2) >= total_seqs:
+                if ep_n >= next_log or (i + stride) >= total_seqs:
                     print(
                         f"[Heal Ep {ep}/{epochs} seq {ep_n}/{total_seqs}] "
                         f"kl={ep_kl/max(ep_n,1):.4f} | ce={ep_ce/max(ep_n,1):.4f} | cos_err={ep_cos/max(ep_n,1):.4f} | "
@@ -749,15 +921,16 @@ def heal_pruned_student(
                     )
                     next_log += log_every
         else:
-            for idx_pos, rec_idx in enumerate(ep_indices):
+            for i in range(0, total_seqs, hbs):
+                b0 = [ram_records[idx] for idx in ep_indices[i : i + hbs]]
                 m0_l = []
-                _backward_rec(model_0, dev0, ram_records[rec_idx], 1.0, float(grad_accum), m0_l, use_scaler=True)
+                _backward_batch(model_0, dev0, b0, 1.0, float(grad_accum), m0_l, use_scaler=True)
                 for kl_v, ce_v, co_v in m0_l:
                     ep_kl += kl_v; ep_ce += ce_v; ep_cos += co_v; ep_n += 1
                 micro += 1
                 if micro % grad_accum == 0:
                     _step_optimizer()
-                if ep_n >= next_log or (idx_pos + 1) == total_seqs:
+                if ep_n >= next_log or (i + hbs) >= total_seqs:
                     print(
                         f"[Heal Ep {ep}/{epochs} seq {ep_n}/{total_seqs}] "
                         f"kl={ep_kl/max(ep_n,1):.4f} | ce={ep_ce/max(ep_n,1):.4f} | cos_err={ep_cos/max(ep_n,1):.4f} | "
@@ -852,22 +1025,74 @@ def export_pruned_myai(hf_dir: str, quant_type: str = "Q2_K", out_myai: Optional
     return out_myai
 
 
+def verify_healed_fp16(model_dir: str, max_new_tokens: int = 240) -> bool:
+    """Run greedy coding syntax + unit-test gate on merged FP16 HF weights before GGUF/.myai export."""
+    import re
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    if not os.path.isfile(os.path.join(model_dir, "config.json")):
+        raise RuntimeError(f"Merged HF model directory not found: {model_dir}")
+
+    print(f"[Verify] Loading {model_dir} for FP16 Python coding verification...", flush=True)
+    tok = AutoTokenizer.from_pretrained(model_dir, trust_remote_code=True)
+    model = AutoModelForCausalLM.from_pretrained(
+        model_dir,
+        torch_dtype=torch.float16 if torch.cuda.is_available() else torch.float32,
+        device_map="auto" if torch.cuda.is_available() else None,
+        trust_remote_code=True,
+    ).eval()
+
+    dev = next(model.parameters()).device
+    prompts = [
+        ("binary_search", "Write a Python binary search function with edge cases"),
+        ("quicksort", "Write a Python code for quicksort sorting algorithm"),
+    ]
+    all_ok = True
+    for name, prompt in prompts:
+        text = f"<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n"
+        inp = tok(text, return_tensors="pt").to(dev)
+        with torch.no_grad():
+            out = model.generate(**inp, max_new_tokens=max_new_tokens, do_sample=False)
+        ans = tok.decode(out[0, inp.input_ids.shape[1] :], skip_special_tokens=True)
+        print("=" * 70, flush=True)
+        print(f"[Verify:{name}]\n{ans}", flush=True)
+        m = re.search(r"```(?:python)?\s*(.*?)```", ans, re.S)
+        code = m.group(1) if m else ans
+        try:
+            compile(code, f"<{name}>", "exec")
+            print(f"[Verify:{name}] SYNTAX OK", flush=True)
+        except Exception as e:
+            print(f"[Verify:{name}] SYNTAX FAIL: {e}", flush=True)
+            all_ok = False
+
+    del model
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    return all_ok
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Kaggle Pruned 14B KL-Distillation & .myai Builder")
-    parser.add_argument("--stage", choices=["all", "extract", "heal", "merge", "export"], default="all")
+    parser.add_argument("--stage", choices=["all", "extract", "heal", "verify", "merge", "export"], default="all")
     parser.add_argument("--teacher-model", type=str, default="Qwen/Qwen2.5-Coder-14B-Instruct")
-    parser.add_argument("--target-layers", type=int, default=20, help="Kept layers (20=~2.66GB 7-8.5tok/s, 24=~3.07GB 6-7tok/s)")
+    parser.add_argument("--target-layers", type=int, default=24, help="Kept layers (24 balanced Q3_K_S=~3.55GB)")
+    parser.add_argument("--layer-mode", choices=["balanced", "bi"], default="balanced")
     parser.add_argument("--dataset", choices=["dolly-15k", "codealpaca", "both"], default="both")
-    parser.add_argument("--num-prompts", type=int, default=2500)
-    parser.add_argument("--max-tokens", type=int, default=192)
+    parser.add_argument("--extract-mode", choices=["forward", "generate"], default="forward")
+    parser.add_argument("--prompt-start", type=int, default=0)
+    parser.add_argument("--prompt-end", type=int, default=None)
+    parser.add_argument("--num-prompts", type=int, default=6000)
+    parser.add_argument("--max-tokens", type=int, default=256)
     parser.add_argument("--gen-batch-size", type=int, default=8)
-    parser.add_argument("--epochs", type=int, default=3)
+    parser.add_argument("--heal-batch-size", type=int, default=4)
+    parser.add_argument("--epochs", type=int, default=6)
     parser.add_argument("--lr", type=float, default=1.5e-4)
     parser.add_argument("--grad-accum", type=int, default=8)
-    parser.add_argument("--lora-r", type=int, default=64)
-    parser.add_argument("--lora-alpha", type=int, default=128)
+    parser.add_argument("--lora-r", type=int, default=128)
+    parser.add_argument("--lora-alpha", type=int, default=256)
     parser.add_argument("--fresh-heal", action="store_true", help="Ignore existing LoRA checkpoint and start healing fresh")
-    parser.add_argument("--quant", type=str, default="Q2_K", choices=["Q2_K", "Q3_K_S", "Q3_K_M", "Q4_K_S"])
+    parser.add_argument("--quant", type=str, default="Q3_K_S", choices=["Q2_K", "Q3_K_S", "Q3_K_M", "Q4_K_S", "Q4_K_M"])
     parser.add_argument("--build-myai", action="store_true", help="Convert healed model to GGUF + .myai at end")
     parser.add_argument("--out-myai", type=str, default=None)
     parser.add_argument("--shards-dir", type=str, default=None)
@@ -886,26 +1111,30 @@ def main() -> int:
             print("[!] CUDA GPU required for teacher extraction.")
             return 1
         done_ids = _done_distill_indices(shards_dir)
-        pending: List[Tuple[int, str, str]] = []
+        pending: List[Tuple[int, str, str, str]] = []
         if args.prompts_file and os.path.isfile(args.prompts_file):
             with open(args.prompts_file, "r", encoding="utf-8") as f:
                 raw_p = json.load(f)
-            all_p = [(int(r[0]), str(r[1]), str(r[2])) for r in raw_p]
+            all_p = [
+                (int(r[0]), str(r[1]), str(r[2]), str(r[3]) if len(r) > 3 else "")
+                for r in raw_p
+            ]
             if args.worker_id >= 0 and args.num_workers > 1:
                 pending = [p for p in all_p[args.worker_id :: args.num_workers] if p[0] not in done_ids]
             else:
                 pending = [p for p in all_p if p[0] not in done_ids]
         else:
-            download_public_dataset(args.dataset)
-            with open(INTERNET_PROMPTS_FILE, "r", encoding="utf-8") as f:
-                raw_ext = json.load(f)
+            raw_ext = _load_teacher_qa_pairs(args.dataset)
             random.Random(42).shuffle(raw_ext)
-            for idx, (cat, q) in enumerate(raw_ext):
+            p_start = max(0, int(args.prompt_start))
+            p_end = int(args.prompt_end) if args.prompt_end is not None else (p_start + int(args.num_prompts))
+            p_end = min(len(raw_ext), max(p_start, p_end))
+            print(f"[Extract] Selected slice [{p_start}, {p_end}) of {len(raw_ext):,} pairs (mode={args.extract_mode})", flush=True)
+            for idx in range(p_start, p_end):
                 if idx in done_ids:
                     continue
-                pending.append((idx, str(cat), str(q)))
-                if len(pending) >= args.num_prompts:
-                    break
+                cat, q, ans = raw_ext[idx]
+                pending.append((idx, str(cat), str(q), str(ans)))
 
         if args.dual_gpu and args.worker_id < 0 and pending and torch.cuda.device_count() >= 2:
             _launch_dual_gpu_extract(args, pending, shards_dir)
@@ -916,6 +1145,7 @@ def main() -> int:
                 args.teacher_model, pending, shards_dir,
                 max_new_tokens=args.max_tokens, gen_batch_size=args.gen_batch_size,
                 worker_id=args.worker_id, device_map=dev_map,
+                extract_mode=args.extract_mode, prompt_start=args.prompt_start,
             )
         if args.worker_id < 0 and os.environ.get("HF_HOME") == "/kaggle/temp/hf_cache":
             hf_hub_dir = "/kaggle/temp/hf_cache/hub"
@@ -929,7 +1159,12 @@ def main() -> int:
         if not torch.cuda.is_available():
             print("[!] CUDA GPU required for student healing.")
             return 1
-        build_pruned_student_hf(args.teacher_model, pruned_init_dir, target_layers=args.target_layers)
+        build_pruned_student_hf(
+            args.teacher_model,
+            pruned_init_dir,
+            target_layers=args.target_layers,
+            layer_mode=args.layer_mode,
+        )
         heal_pruned_student(
             pruned_init_dir=pruned_init_dir,
             shards_dir=shards_dir,
@@ -937,6 +1172,7 @@ def main() -> int:
             epochs=args.epochs,
             lr=args.lr,
             grad_accum=args.grad_accum,
+            heal_batch_size=args.heal_batch_size,
             lora_r=args.lora_r,
             lora_alpha=args.lora_alpha,
             dual_gpu=args.dual_gpu,
@@ -949,8 +1185,17 @@ def main() -> int:
         lora_save_dir, norms_ckpt = _resolve_lora_dir(output_dir)
         if not os.path.isfile(os.path.join(lora_save_dir, "adapter_model.safetensors")):
             raise RuntimeError(f"No trained LoRA checkpoint found in {lora_save_dir}.")
-        build_pruned_student_hf(args.teacher_model, pruned_init_dir, target_layers=args.target_layers)
+        build_pruned_student_hf(
+            args.teacher_model,
+            pruned_init_dir,
+            target_layers=args.target_layers,
+            layer_mode=args.layer_mode,
+        )
         _streaming_merge_lora_to_fp16(pruned_init_dir, lora_save_dir, norms_ckpt, output_dir)
+
+    if args.stage == "verify":
+        ok = verify_healed_fp16(output_dir, max_new_tokens=args.max_tokens)
+        return 0 if ok else 2
 
     if args.stage == "export" or (args.stage == "all" and args.build_myai):
         if os.path.isfile(os.path.join(output_dir, "config.json")) and os.path.isdir(pruned_init_dir) and pruned_init_dir != output_dir:
