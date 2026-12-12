@@ -672,6 +672,7 @@ def heal_pruned_student(
     dual_gpu: bool = False,
     fresh_heal: bool = False,
     pad_token_id: int = 151643,
+    skip_merge: bool = False,
 ) -> None:
     """
     Train 4-bit QLoRA adapters + unfrozen RMSNorms across 1 or 2 GPUs (parallel threads)
@@ -757,25 +758,45 @@ def heal_pruned_student(
 
     from concurrent.futures import ThreadPoolExecutor
 
-    ram_records: List[Dict[str, object]] = []
-    ram_bytes = 0
-    for sp in shard_files:
-        d = torch.load(sp, map_location="cpu", weights_only=False)
-        for r in d["records"]:
-            if int(r["input_ids"].size(0)) - int(r["resp_start"]) >= 4:
-                ram_records.append(r)
-                ram_bytes += (
-                    r["input_ids"].numel() * r["input_ids"].element_size()
-                    + r["topk_ids"].numel() * r["topk_ids"].element_size()
-                    + r["topk_probs"].numel() * r["topk_probs"].element_size()
-                    + r["h_teacher"].numel() * r["h_teacher"].element_size()
-                )
-    total_seqs = len(ram_records)
-    print(
-        f"[Heal] Cached {total_seqs:,} sequences in System RAM ({ram_bytes / (1024 ** 3):.2f} GB) -> "
-        f"feeding {'T4-0 + T4-1 in parallel' if use_two_gpus else 'T4-0'}",
-        flush=True,
-    )
+    total_disk_bytes = sum(os.path.getsize(sp) for sp in shard_files)
+    stream_windows = total_disk_bytes > int(4.5 * (1024 ** 3))
+    cached_records: Optional[List[Dict[str, object]]] = None
+    total_seqs = 0
+    if not stream_windows:
+        ram_records_all: List[Dict[str, object]] = []
+        ram_bytes = 0
+        for sp in shard_files:
+            d = torch.load(sp, map_location="cpu", weights_only=False)
+            for r in d["records"]:
+                if int(r["input_ids"].size(0)) - int(r["resp_start"]) >= 4:
+                    ram_records_all.append(r)
+                    ram_bytes += (
+                        r["input_ids"].numel() * r["input_ids"].element_size()
+                        + r["topk_ids"].numel() * r["topk_ids"].element_size()
+                        + r["topk_probs"].numel() * r["topk_probs"].element_size()
+                        + r["h_teacher"].numel() * r["h_teacher"].element_size()
+                    )
+        cached_records = ram_records_all
+        total_seqs = len(cached_records)
+        print(
+            f"[Heal] Cached {total_seqs:,} sequences in System RAM ({ram_bytes / (1024 ** 3):.2f} GB) -> "
+            f"feeding {'T4-0 + T4-1 in parallel' if use_two_gpus else 'T4-0'}",
+            flush=True,
+        )
+    else:
+        for sp in shard_files:
+            d = torch.load(sp, map_location="cpu", weights_only=False)
+            for r in d["records"]:
+                if int(r["input_ids"].size(0)) - int(r["resp_start"]) >= 4:
+                    total_seqs += 1
+            del d
+        gc.collect()
+        print(
+            f"[Heal] Streaming {len(shard_files)} shards ({total_seqs:,} sequences, "
+            f"{total_disk_bytes / (1024 ** 3):.2f} GB on disk) in ~4.0 GB RAM windows -> "
+            f"feeding {'T4-0 + T4-1 in parallel' if use_two_gpus else 'T4-0'}",
+            flush=True,
+        )
     eff_step_seqs = max(1, grad_accum * max(1, heal_batch_size) * (2 if use_two_gpus else 1))
     steps_per_epoch = max(1, total_seqs // eff_step_seqs)
     total_opt_steps = max(1, epochs * steps_per_epoch)
@@ -883,13 +904,30 @@ def heal_pruned_student(
                     p1.data.copy_(p0.data.to(dev1, non_blocking=True))
             torch.cuda.synchronize(dev1)
 
+    def _build_epoch_windows() -> List[List[str]]:
+        shuffled = list(shard_files)
+        random.shuffle(shuffled)
+        windows: List[List[str]] = []
+        cur_w: List[str] = []
+        cur_b = 0
+        max_w_bytes = int(4.0 * (1024 ** 3))
+        for sp in shuffled:
+            sz = os.path.getsize(sp)
+            if cur_w and (cur_b + sz) > max_w_bytes:
+                windows.append(cur_w)
+                cur_w = []
+                cur_b = 0
+            cur_w.append(sp)
+            cur_b += sz
+        if cur_w:
+            windows.append(cur_w)
+        return windows
+
     log_every = max(1, total_seqs // 8)
     for ep in range(1, epochs + 1):
         model_0.train()
         if model_1 is not None:
             model_1.train()
-        ep_indices = list(range(total_seqs))
-        random.shuffle(ep_indices)
         ep_kl = ep_ce = ep_cos = 0.0
         ep_n = 0
         micro = 0
@@ -900,55 +938,77 @@ def heal_pruned_student(
         t_ep = time.perf_counter()
 
         hbs = max(1, int(heal_batch_size))
-        if gpu_pool is not None and model_1 is not None and dev1 is not None:
-            stride = hbs * 2
-            for i in range(0, total_seqs, stride):
-                scale_v = float(scaler.get_scale())
-                b0 = [ram_records[idx] for idx in ep_indices[i : i + hbs]]
-                b1 = [ram_records[idx] for idx in ep_indices[i + hbs : i + stride]]
-                if b1:
-                    m0_l: List[Tuple[float, float, float]] = []
-                    m1_l: List[Tuple[float, float, float]] = []
-                    f0 = gpu_pool.submit(_backward_batch, model_0, dev0, b0, scale_v, float(grad_accum * 2), m0_l, True)
-                    f1 = gpu_pool.submit(_backward_batch, model_1, dev1, b1, scale_v, float(grad_accum * 2), m1_l, False)
-                    f0.result()
-                    f1.result()
-                    for kl_v, ce_v, co_v in m0_l + m1_l:
-                        ep_kl += kl_v; ep_ce += ce_v; ep_cos += co_v; ep_n += 1
-                else:
+        window_list: List[Optional[List[str]]] = [None] if cached_records is not None else list(_build_epoch_windows())
+        for w_paths in window_list:
+            if w_paths is None:
+                assert cached_records is not None
+                win_records = cached_records
+            else:
+                win_records = []
+                for sp in w_paths:
+                    d = torch.load(sp, map_location="cpu", weights_only=False)
+                    for r in d["records"]:
+                        if int(r["input_ids"].size(0)) - int(r["resp_start"]) >= 4:
+                            win_records.append(r)
+                    del d
+
+            win_n = len(win_records)
+            ep_indices = list(range(win_n))
+            random.shuffle(ep_indices)
+
+            if gpu_pool is not None and model_1 is not None and dev1 is not None:
+                stride = hbs * 2
+                for i in range(0, win_n, stride):
+                    scale_v = float(scaler.get_scale())
+                    b0 = [win_records[idx] for idx in ep_indices[i : i + hbs]]
+                    b1 = [win_records[idx] for idx in ep_indices[i + hbs : i + stride]]
+                    if b1:
+                        m0_l: List[Tuple[float, float, float]] = []
+                        m1_l: List[Tuple[float, float, float]] = []
+                        f0 = gpu_pool.submit(_backward_batch, model_0, dev0, b0, scale_v, float(grad_accum * 2), m0_l, True)
+                        f1 = gpu_pool.submit(_backward_batch, model_1, dev1, b1, scale_v, float(grad_accum * 2), m1_l, False)
+                        f0.result()
+                        f1.result()
+                        for kl_v, ce_v, co_v in m0_l + m1_l:
+                            ep_kl += kl_v; ep_ce += ce_v; ep_cos += co_v; ep_n += 1
+                    else:
+                        m0_l = []
+                        _backward_batch(model_0, dev0, b0, scale_v, float(grad_accum), m0_l, use_scaler=True)
+                        for kl_v, ce_v, co_v in m0_l:
+                            ep_kl += kl_v; ep_ce += ce_v; ep_cos += co_v; ep_n += 1
+                    micro += 1
+                    if micro % grad_accum == 0:
+                        _step_optimizer()
+                    if ep_n >= next_log or ep_n >= total_seqs:
+                        print(
+                            f"[Heal Ep {ep}/{epochs} seq {ep_n}/{total_seqs}] "
+                            f"kl={ep_kl/max(ep_n,1):.4f} | ce={ep_ce/max(ep_n,1):.4f} | cos_err={ep_cos/max(ep_n,1):.4f} | "
+                            f"{time.perf_counter()-t_ep:.0f}s",
+                            flush=True,
+                        )
+                        next_log += log_every
+            else:
+                for i in range(0, win_n, hbs):
+                    b0 = [win_records[idx] for idx in ep_indices[i : i + hbs]]
                     m0_l = []
-                    _backward_batch(model_0, dev0, b0, scale_v, float(grad_accum), m0_l, use_scaler=True)
+                    _backward_batch(model_0, dev0, b0, 1.0, float(grad_accum), m0_l, use_scaler=True)
                     for kl_v, ce_v, co_v in m0_l:
                         ep_kl += kl_v; ep_ce += ce_v; ep_cos += co_v; ep_n += 1
-                micro += 1
-                if micro % grad_accum == 0:
-                    _step_optimizer()
-                if ep_n >= next_log or (i + stride) >= total_seqs:
-                    print(
-                        f"[Heal Ep {ep}/{epochs} seq {ep_n}/{total_seqs}] "
-                        f"kl={ep_kl/max(ep_n,1):.4f} | ce={ep_ce/max(ep_n,1):.4f} | cos_err={ep_cos/max(ep_n,1):.4f} | "
-                        f"{time.perf_counter()-t_ep:.0f}s",
-                        flush=True,
-                    )
-                    next_log += log_every
-        else:
-            for i in range(0, total_seqs, hbs):
-                b0 = [ram_records[idx] for idx in ep_indices[i : i + hbs]]
-                m0_l = []
-                _backward_batch(model_0, dev0, b0, 1.0, float(grad_accum), m0_l, use_scaler=True)
-                for kl_v, ce_v, co_v in m0_l:
-                    ep_kl += kl_v; ep_ce += ce_v; ep_cos += co_v; ep_n += 1
-                micro += 1
-                if micro % grad_accum == 0:
-                    _step_optimizer()
-                if ep_n >= next_log or (i + hbs) >= total_seqs:
-                    print(
-                        f"[Heal Ep {ep}/{epochs} seq {ep_n}/{total_seqs}] "
-                        f"kl={ep_kl/max(ep_n,1):.4f} | ce={ep_ce/max(ep_n,1):.4f} | cos_err={ep_cos/max(ep_n,1):.4f} | "
-                        f"{time.perf_counter()-t_ep:.0f}s",
-                        flush=True,
-                    )
-                    next_log += log_every
+                    micro += 1
+                    if micro % grad_accum == 0:
+                        _step_optimizer()
+                    if ep_n >= next_log or ep_n >= total_seqs:
+                        print(
+                            f"[Heal Ep {ep}/{epochs} seq {ep_n}/{total_seqs}] "
+                            f"kl={ep_kl/max(ep_n,1):.4f} | ce={ep_ce/max(ep_n,1):.4f} | cos_err={ep_cos/max(ep_n,1):.4f} | "
+                            f"{time.perf_counter()-t_ep:.0f}s",
+                            flush=True,
+                        )
+                        next_log += log_every
+
+            if w_paths is not None:
+                del win_records
+                gc.collect()
 
         if micro % grad_accum != 0:
             _step_optimizer()
@@ -963,11 +1023,12 @@ def heal_pruned_student(
 
     if gpu_pool is not None:
         gpu_pool.shutdown(wait=True)
-    del ram_records, model_0, model_1, optimizer, scheduler, scaler
+    del cached_records, model_0, model_1, optimizer, scheduler, scaler
     gc.collect()
     torch.cuda.empty_cache()
 
-    _streaming_merge_lora_to_fp16(pruned_init_dir, lora_save_dir, norms_ckpt, output_dir)
+    if not skip_merge:
+        _streaming_merge_lora_to_fp16(pruned_init_dir, lora_save_dir, norms_ckpt, output_dir)
 
 
 def export_pruned_myai(hf_dir: str, quant_type: str = "Q2_K", out_myai: Optional[str] = None) -> str:
@@ -1103,6 +1164,7 @@ def main() -> int:
     parser.add_argument("--lora-r", type=int, default=128)
     parser.add_argument("--lora-alpha", type=int, default=256)
     parser.add_argument("--fresh-heal", action="store_true", help="Ignore existing LoRA checkpoint and start healing fresh")
+    parser.add_argument("--skip-merge", action="store_true", help="Save LoRA/RMSNorm checkpoint only; run --stage merge separately")
     parser.add_argument("--quant", type=str, default="Q3_K_S", choices=["Q2_K", "Q3_K_S", "Q3_K_M", "Q4_K_S", "Q4_K_M"])
     parser.add_argument("--build-myai", action="store_true", help="Convert healed model to GGUF + .myai at end")
     parser.add_argument("--out-myai", type=str, default=None)
@@ -1188,6 +1250,7 @@ def main() -> int:
             lora_alpha=args.lora_alpha,
             dual_gpu=args.dual_gpu,
             fresh_heal=args.fresh_heal,
+            skip_merge=args.skip_merge,
         )
 
     if args.stage == "merge" or (
