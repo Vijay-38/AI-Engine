@@ -7,8 +7,10 @@ tokens (t_{i+2} .. t_{i+5}) in < 3 ms on CPU using a compact active vocabulary
 learned from empirical 14B generations (`data/tiers/learned_14b_common.json`).
 """
 
+import ctypes
 import json
 import os
+import platform
 from typing import Dict, List, Optional, Tuple
 
 import torch
@@ -228,6 +230,9 @@ class EagleMultiTokenHead(nn.Module):
             nn.Linear(self.d_draft, self.d_model, bias=False) if enable_feat_proj else None
         )
         self.meta: Dict[str, object] = {}
+        self._cpp_lib = None
+        self._cpp_struct = None
+        self._cpp_keepalive: List[object] = []
 
     def init_state(
         self,
@@ -408,6 +413,60 @@ class EagleMultiTokenHead(nn.Module):
         14B hidden state, accepted token, and optional recent context window.
         """
         self.eval()
+        if not self.training and self._cpp_struct is None and h_norm_14b.device.type == "cpu":
+            self.init_cpp_backend()
+        if (
+            not self.training
+            and self._cpp_struct is not None
+            and self._cpp_lib is not None
+            and h_norm_14b.device.type == "cpu"
+        ):
+            h_vec = h_norm_14b.detach().float().view(-1)
+            if not h_vec.is_contiguous():
+                h_vec = h_vec.contiguous()
+            curr_idx = self.vocab_mapper.encode_id(next_tok_id)
+            ctx_arr = (ctypes.c_int32 * self.max_ctx_len)()
+            ctx_len = 0
+            if self.ctx_attn is not None:
+                raw = list(recent_tokens) if recent_tokens else [next_tok_id]
+                if not raw or raw[-1] != next_tok_id:
+                    raw = raw + [next_tok_id]
+                raw = raw[-self.max_ctx_len :]
+                encoded = [self.vocab_mapper.encode_id(t) for t in raw]
+                pad_len = self.max_ctx_len - len(encoded)
+                if pad_len > 0:
+                    encoded = [0] * pad_len + encoded
+                for i, v in enumerate(encoded):
+                    ctx_arr[i] = int(v)
+                ctx_len = self.max_ctx_len
+            n_thresh = len(step_thresholds) if step_thresholds else 0
+            thresh_arr = (ctypes.c_float * max(1, n_thresh))()
+            if step_thresholds:
+                for i, v in enumerate(step_thresholds):
+                    thresh_arr[i] = float(v)
+            out_ids = (ctypes.c_int32 * max(1, max_draft))()
+            out_probs = (ctypes.c_float * max(1, max_draft))()
+            cnt = self._cpp_lib.eagle_predict_draft_i8(
+                ctypes.byref(self._cpp_struct),
+                h_vec.data_ptr(),
+                int(curr_idx),
+                ctx_arr if ctx_len > 0 else None,
+                int(ctx_len),
+                int(max_draft),
+                thresh_arr if n_thresh > 0 else None,
+                int(n_thresh),
+                ctypes.c_float(float(min_prob)),
+                out_ids,
+                out_probs,
+            )
+            drafts_cpp: List[Tuple[int, float]] = []
+            for i in range(int(cnt)):
+                real_tid = self.vocab_mapper.decode_idx(int(out_ids[i]))
+                if real_tid < 0:
+                    break
+                drafts_cpp.append((real_tid, float(out_probs[i])))
+            return drafts_cpp
+
         h_in = h_norm_14b.float()
         if h_in.dim() == 1:
             h_in = h_in.unsqueeze(0)
@@ -456,6 +515,50 @@ class EagleMultiTokenHead(nn.Module):
     ) -> List[int]:
         """Return top-k next-token branch candidates for multi-branch verification."""
         self.eval()
+        if not self.training and self._cpp_struct is None and h_norm_14b.device.type == "cpu":
+            self.init_cpp_backend()
+        if (
+            not self.training
+            and self._cpp_struct is not None
+            and self._cpp_lib is not None
+            and h_norm_14b.device.type == "cpu"
+        ):
+            h_vec = h_norm_14b.detach().float().view(-1)
+            if not h_vec.is_contiguous():
+                h_vec = h_vec.contiguous()
+            curr_idx = self.vocab_mapper.encode_id(next_tok_id)
+            ctx_arr = (ctypes.c_int32 * self.max_ctx_len)()
+            ctx_len = 0
+            if self.ctx_attn is not None:
+                raw = list(recent_tokens) if recent_tokens else [next_tok_id]
+                if not raw or raw[-1] != next_tok_id:
+                    raw = raw + [next_tok_id]
+                raw = raw[-self.max_ctx_len :]
+                encoded = [self.vocab_mapper.encode_id(t) for t in raw]
+                pad_len = self.max_ctx_len - len(encoded)
+                if pad_len > 0:
+                    encoded = [0] * pad_len + encoded
+                for i, v in enumerate(encoded):
+                    ctx_arr[i] = int(v)
+                ctx_len = self.max_ctx_len
+            out_ids = (ctypes.c_int32 * max(1, top_k))()
+            cnt = self._cpp_lib.eagle_predict_branches_i8(
+                ctypes.byref(self._cpp_struct),
+                h_vec.data_ptr(),
+                int(curr_idx),
+                ctx_arr if ctx_len > 0 else None,
+                int(ctx_len),
+                int(top_k),
+                ctypes.c_float(float(min_prob)),
+                out_ids,
+            )
+            out_cpp: List[int] = []
+            for i in range(int(cnt)):
+                tid = self.vocab_mapper.decode_idx(int(out_ids[i]))
+                if tid >= 0 and tid not in out_cpp:
+                    out_cpp.append(tid)
+            return out_cpp
+
         h_in = h_norm_14b.float()
         if h_in.dim() == 1:
             h_in = h_in.unsqueeze(0)
@@ -534,7 +637,155 @@ class EagleMultiTokenHead(nn.Module):
         model.lm_head.weight = model.tok_emb.weight
         model.meta = dict(payload.get("meta", {}))
         model.eval()
+        model.init_cpp_backend()
         return model
+
+    def init_cpp_backend(self) -> bool:
+        """Quantize linear weights to per-row symmetric INT8 and bind C++ AVX2 kernel."""
+        if self._cpp_struct is not None:
+            return True
+        lib_name = "libquant_gemv.dll" if platform.system() == "Windows" else "libquant_gemv.so"
+        lib_path = os.path.join(ROOT_DIR, "csrc", lib_name)
+        if not os.path.isfile(lib_path):
+            return False
+        try:
+            lib = ctypes.CDLL(lib_path)
+            if not hasattr(lib, "eagle_predict_draft_i8") or not hasattr(lib, "eagle_predict_branches_i8"):
+                return False
+        except Exception:
+            return False
+
+        class _EagleCppWeights(ctypes.Structure):
+            _fields_ = [
+                ("d_model", ctypes.c_int),
+                ("d_draft", ctypes.c_int),
+                ("vocab_size", ctypes.c_int),
+                ("num_blocks", ctypes.c_int),
+                ("use_ctx_attn", ctypes.c_int),
+                ("max_ctx_len", ctypes.c_int),
+                ("n_heads", ctypes.c_int),
+                ("proj_h_q", ctypes.c_void_p),
+                ("proj_h_s", ctypes.c_void_p),
+                ("h_norm_w", ctypes.c_void_p),
+                ("h_norm_b", ctypes.c_void_p),
+                ("ctx_pos_emb", ctypes.c_void_p),
+                ("ctx_q_norm_w", ctypes.c_void_p),
+                ("ctx_q_norm_b", ctypes.c_void_p),
+                ("ctx_kv_norm_w", ctypes.c_void_p),
+                ("ctx_kv_norm_b", ctypes.c_void_p),
+                ("ctx_q_q", ctypes.c_void_p),
+                ("ctx_q_s", ctypes.c_void_p),
+                ("ctx_k_q", ctypes.c_void_p),
+                ("ctx_k_s", ctypes.c_void_p),
+                ("ctx_v_q", ctypes.c_void_p),
+                ("ctx_v_s", ctypes.c_void_p),
+                ("ctx_o_q", ctypes.c_void_p),
+                ("ctx_o_s", ctypes.c_void_p),
+                ("fuse_q", ctypes.c_void_p),
+                ("fuse_s", ctypes.c_void_p),
+                ("fuse_norm_w", ctypes.c_void_p),
+                ("fuse_norm_b", ctypes.c_void_p),
+                ("blk_norm_w", ctypes.c_void_p),
+                ("blk_norm_b", ctypes.c_void_p),
+                ("blk_gu_q", ctypes.c_void_p),
+                ("blk_gu_s", ctypes.c_void_p),
+                ("blk_down_q", ctypes.c_void_p),
+                ("blk_down_s", ctypes.c_void_p),
+                ("out_norm_w", ctypes.c_void_p),
+                ("out_norm_b", ctypes.c_void_p),
+                ("tok_emb_f32", ctypes.c_void_p),
+                ("lm_head_q", ctypes.c_void_p),
+                ("lm_head_s", ctypes.c_void_p),
+            ]
+
+        lib.eagle_predict_draft_i8.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int,
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_float,
+            ctypes.c_void_p, ctypes.c_void_p,
+        ]
+        lib.eagle_predict_draft_i8.restype = ctypes.c_int
+
+        lib.eagle_predict_branches_i8.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int,
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+            ctypes.c_float, ctypes.c_void_p,
+        ]
+        lib.eagle_predict_branches_i8.restype = ctypes.c_int
+
+        keep: List[object] = []
+
+        def _f32(t: torch.Tensor) -> int:
+            c = t.detach().to(device="cpu", dtype=torch.float32).contiguous()
+            keep.append(c)
+            return c.data_ptr()
+
+        def _q_i8(t: torch.Tensor) -> Tuple[int, int]:
+            w = t.detach().to(device="cpu", dtype=torch.float32).contiguous()
+            max_abs = w.abs().amax(dim=1).clamp(min=1e-8)
+            sc = (max_abs / 127.0).contiguous()
+            wq = torch.clamp(torch.round(w / sc.unsqueeze(1)), -127, 127).to(torch.int8).contiguous()
+            keep.append(wq)
+            keep.append(sc)
+            return wq.data_ptr(), sc.data_ptr()
+
+        ew = _EagleCppWeights()
+        ew.d_model = int(self.d_model)
+        ew.d_draft = int(self.d_draft)
+        ew.vocab_size = int(self.vocab_mapper.size)
+        ew.num_blocks = int(self.num_blocks)
+        ew.use_ctx_attn = 1 if self.ctx_attn is not None else 0
+        ew.max_ctx_len = int(self.max_ctx_len)
+        ew.n_heads = int(self.ctx_attn.n_heads) if self.ctx_attn is not None else 1
+
+        ew.proj_h_q, ew.proj_h_s = _q_i8(self.proj_h.weight)
+        ew.h_norm_w = _f32(self.h_norm.weight)
+        ew.h_norm_b = _f32(self.h_norm.bias)
+
+        if self.ctx_attn is not None:
+            ew.ctx_pos_emb = _f32(self.ctx_attn.pos_emb.weight)
+            ew.ctx_q_norm_w = _f32(self.ctx_attn.q_norm.weight)
+            ew.ctx_q_norm_b = _f32(self.ctx_attn.q_norm.bias)
+            ew.ctx_kv_norm_w = _f32(self.ctx_attn.kv_norm.weight)
+            ew.ctx_kv_norm_b = _f32(self.ctx_attn.kv_norm.bias)
+            ew.ctx_q_q, ew.ctx_q_s = _q_i8(self.ctx_attn.q_proj.weight)
+            ew.ctx_k_q, ew.ctx_k_s = _q_i8(self.ctx_attn.k_proj.weight)
+            ew.ctx_v_q, ew.ctx_v_s = _q_i8(self.ctx_attn.v_proj.weight)
+            ew.ctx_o_q, ew.ctx_o_s = _q_i8(self.ctx_attn.out_proj.weight)
+
+        ew.fuse_q, ew.fuse_s = _q_i8(self.fuse.weight)
+        ew.fuse_norm_w = _f32(self.fuse_norm.weight)
+        ew.fuse_norm_b = _f32(self.fuse_norm.bias)
+
+        nb = len(self.step_blocks)
+        blk_nw_arr = (ctypes.c_void_p * nb)()
+        blk_nb_arr = (ctypes.c_void_p * nb)()
+        blk_guq_arr = (ctypes.c_void_p * nb)()
+        blk_gus_arr = (ctypes.c_void_p * nb)()
+        blk_dq_arr = (ctypes.c_void_p * nb)()
+        blk_ds_arr = (ctypes.c_void_p * nb)()
+        for bi, blk in enumerate(self.step_blocks):
+            blk_nw_arr[bi] = _f32(blk.norm.weight)
+            blk_nb_arr[bi] = _f32(blk.norm.bias)
+            blk_guq_arr[bi], blk_gus_arr[bi] = _q_i8(blk.w_gate_up.weight)
+            blk_dq_arr[bi], blk_ds_arr[bi] = _q_i8(blk.w_down.weight)
+        keep.extend([blk_nw_arr, blk_nb_arr, blk_guq_arr, blk_gus_arr, blk_dq_arr, blk_ds_arr])
+        ew.blk_norm_w = ctypes.cast(blk_nw_arr, ctypes.c_void_p)
+        ew.blk_norm_b = ctypes.cast(blk_nb_arr, ctypes.c_void_p)
+        ew.blk_gu_q = ctypes.cast(blk_guq_arr, ctypes.c_void_p)
+        ew.blk_gu_s = ctypes.cast(blk_gus_arr, ctypes.c_void_p)
+        ew.blk_down_q = ctypes.cast(blk_dq_arr, ctypes.c_void_p)
+        ew.blk_down_s = ctypes.cast(blk_ds_arr, ctypes.c_void_p)
+
+        ew.out_norm_w = _f32(self.out_norm.weight)
+        ew.out_norm_b = _f32(self.out_norm.bias)
+        ew.tok_emb_f32 = _f32(self.tok_emb.weight)
+        ew.lm_head_q, ew.lm_head_s = _q_i8(self.tok_emb.weight)
+
+        self._cpp_lib = lib
+        self._cpp_struct = ew
+        self._cpp_keepalive = keep
+        return True
 
     @classmethod
     def try_load_default(cls, path: str = EAGLE_MODEL_PATH) -> Optional["EagleMultiTokenHead"]:

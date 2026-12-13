@@ -12,6 +12,7 @@
 #include <cstring>
 #include <vector>
 #include <algorithm>
+#include <chrono>
 
 #if defined(_OPENMP)
 #include <omp.h>
@@ -72,6 +73,66 @@ EXPORT_API void omp_set_threads(int n) {
 
 EXPORT_API int omp_get_threads() {
     return omp_get_max_threads();
+}
+
+static int g_compact_gate_up = 0;
+
+EXPORT_API void set_compact_gate_up(int enabled) {
+    g_compact_gate_up = enabled ? 1 : 0;
+}
+
+EXPORT_API int get_compact_gate_up() {
+    return g_compact_gate_up;
+}
+
+static int g_q3k_kernel_mode = 0;
+
+EXPORT_API void set_q3k_kernel_mode(int mode) {
+    g_q3k_kernel_mode = (mode == 1) ? 1 : 0;
+}
+
+EXPORT_API int get_q3k_kernel_mode() {
+    return g_q3k_kernel_mode;
+}
+
+static int g_persistent_omp = 0;
+
+EXPORT_API void set_persistent_omp(int mode) {
+    g_persistent_omp = (mode == 1 || mode == 2) ? mode : 0;
+}
+
+EXPORT_API int get_persistent_omp() {
+    return g_persistent_omp;
+}
+
+static int g_qkv_mode = 0;
+
+EXPORT_API void set_qkv_mode(int mode) {
+    g_qkv_mode = (mode == 1) ? 1 : 0;
+}
+
+EXPORT_API int get_qkv_mode() {
+    return g_qkv_mode;
+}
+
+static int g_gateup_sched_mode = 0;
+
+EXPORT_API void set_gateup_sched_mode(int mode) {
+    g_gateup_sched_mode = (mode == 1 || mode == 2) ? mode : 0;
+}
+
+EXPORT_API int get_gateup_sched_mode() {
+    return g_gateup_sched_mode;
+}
+
+static int g_router_mode = 0;
+
+EXPORT_API void set_router_mode(int mode) {
+    g_router_mode = (mode == 1 || mode == 2) ? mode : 0;
+}
+
+EXPORT_API int get_router_mode() {
+    return g_router_mode;
 }
 
 /**
@@ -286,6 +347,14 @@ struct block_q6_K {
     uint16_t d;          // 2 bytes: super-scale (fp16)
 }; // 210 bytes total
 
+struct block_q3_64 {
+    uint16_t d;        // 2 bytes: fp16 super-scale
+    int8_t scales[4];  // 4 bytes: signed int8 sub-scales (16 weights each, [-127..127])
+    uint8_t hmask[8];  // 8 bytes: high bit (bit 2, +4 when 1) for 64 quants: byte l bit s = w[s*8 + l]
+    uint8_t qs[16];    // 16 bytes: low 2 bits for 64 quants: byte l bits 2*s..2*s+1 = w[s*16 + l]
+}; // 30 bytes total
+static_assert(sizeof(block_q3_64) == 30, "block_q3_64 must be 30 bytes");
+
 struct block_q8_0 {
     uint16_t d;       // 2 bytes: fp16 scale
     int8_t   qs[32];  // 32 bytes: 32 int8 weights
@@ -363,6 +432,85 @@ static inline void dequantize_block_q3_K(const block_q3_K* blk, float* out) {
             m <<= 1;
         }
         q += 32;
+    }
+}
+
+static inline void dequantize_block_q3_64(const block_q3_64* blk, float* out) {
+    const float d = ggml_fp16_to_fp32(blk->d);
+    for (int idx = 0; idx < 64; ++idx) {
+        const int s = idx >> 4;
+        const float dl = d * static_cast<float>(blk->scales[s]);
+        const int low2 = (blk->qs[idx & 15] >> (2 * s)) & 3;
+        const int hm = (blk->hmask[idx & 7] & (1 << (idx >> 3))) ? 4 : 0;
+        out[idx] = dl * static_cast<float>((low2 | hm) - 4);
+    }
+}
+
+static inline void quantize_block_q3_64(const float* __restrict__ x, block_q3_64* blk) {
+    float sub_dl[4];
+    float max_abs_dl = 0.0f;
+    for (int s = 0; s < 4; ++s) {
+        const float* xs = x + s * 16;
+        float amax = 0.0f;
+        for (int k = 0; k < 16; ++k) {
+            float av = std::fabs(xs[k]);
+            if (av > amax) amax = av;
+        }
+        if (amax < 1e-12f) {
+            sub_dl[s] = 0.0f;
+            continue;
+        }
+        const float cands[4] = {amax / 4.0f, amax / 3.5f, -amax / 4.0f, -amax / 3.5f};
+        float best_dl = cands[0];
+        float best_err = 1e30f;
+        for (int ci = 0; ci < 4; ++ci) {
+            float dl = cands[ci];
+            float inv = 1.0f / dl;
+            float err = 0.0f;
+            for (int k = 0; k < 16; ++k) {
+                int qv = static_cast<int>(std::round(xs[k] * inv));
+                if (qv < -4) qv = -4;
+                if (qv > 3) qv = 3;
+                float diff = xs[k] - dl * static_cast<float>(qv);
+                err += diff * diff;
+            }
+            if (err < best_err) {
+                best_err = err;
+                best_dl = dl;
+            }
+        }
+        sub_dl[s] = best_dl;
+        float adl = std::fabs(best_dl);
+        if (adl > max_abs_dl) max_abs_dl = adl;
+    }
+
+    memset(blk, 0, sizeof(block_q3_64));
+    if (max_abs_dl < 1e-12f) return;
+
+    const float d_est = max_abs_dl / 127.0f;
+    blk->d = ggml_fp32_to_fp16(d_est);
+    const float d_f16 = ggml_fp16_to_fp32(blk->d);
+    if (std::fabs(d_f16) < 1e-12f) return;
+
+    const float inv_d = 1.0f / d_f16;
+    for (int s = 0; s < 4; ++s) {
+        int isc = static_cast<int>(std::round(sub_dl[s] * inv_d));
+        if (isc < -127) isc = -127;
+        if (isc > 127) isc = 127;
+        blk->scales[s] = static_cast<int8_t>(isc);
+        const float dl_q = d_f16 * static_cast<float>(isc);
+        const float inv_w = (std::fabs(dl_q) > 1e-12f) ? (1.0f / dl_q) : 0.0f;
+        for (int k = 0; k < 16; ++k) {
+            const int idx = s * 16 + k;
+            int qv = static_cast<int>(std::round(x[idx] * inv_w));
+            if (qv < -4) qv = -4;
+            if (qv > 3) qv = 3;
+            const uint8_t u_w = static_cast<uint8_t>(qv + 4); // 0..7
+            blk->qs[idx & 15] |= static_cast<uint8_t>((u_w & 3) << (2 * s));
+            if (u_w & 4) {
+                blk->hmask[idx & 7] |= static_cast<uint8_t>(1 << (idx >> 3));
+            }
+        }
     }
 }
 
@@ -560,6 +708,17 @@ static inline int32_t hsum_i32_8(__m256i v) {
     return _mm_cvtsi128_si32(s32);
 }
 
+static inline float hsum_f32_8(__m256 v) {
+    __m128 lo = _mm256_castps256_ps128(v);
+    __m128 hi = _mm256_extractf128_ps(v, 1);
+    __m128 s = _mm_add_ps(lo, hi);
+    __m128 shuf = _mm_movehdup_ps(s);
+    s = _mm_add_ps(s, shuf);
+    shuf = _mm_movehl_ps(shuf, s);
+    s = _mm_add_ss(s, shuf);
+    return _mm_cvtss_f32(s);
+}
+
 static inline __m128i hsum4_i32(__m256i v0, __m256i v1, __m256i v2, __m256i v3) {
     __m256i t01 = _mm256_hadd_epi32(v0, v1);
     __m256i t23 = _mm256_hadd_epi32(v2, v3);
@@ -661,6 +820,78 @@ static inline void quantize_batch_q8_K_transposed(
                 sum16 = _mm_hadd_epi16(sum16, sum16);
                 sum16 = _mm_hadd_epi16(sum16, sum16);
                 dst->bsums[s] = static_cast<int16_t>(_mm_extract_epi16(sum16, 0));
+            }
+        }
+    }
+}
+
+static inline void quantize_batch_q8_K_transposed_c64(
+    const float* __restrict__ x_batch,
+    int in_dim,
+    int cur_b,
+    block_q8_K* __restrict__ q8_t,
+    const uint8_t* __restrict__ c64_in,
+    uint8_t* __restrict__ c64_out = nullptr
+) {
+    const int nb = in_dim / QK_K;
+    const __m256 sign_mask = _mm256_set1_ps(-0.0f);
+    if (c64_out) {
+        memset(c64_out, 0, static_cast<size_t>(nb) * 4);
+    }
+    for (int i = 0; i < cur_b; ++i) {
+        const float* x = x_batch + static_cast<size_t>(i) * in_dim;
+        for (int b = 0; b < nb; ++b) {
+            const int c0 = b * 4;
+            if (c64_in && !c64_in[c0] && !c64_in[c0 + 1] && !c64_in[c0 + 2] && !c64_in[c0 + 3]) {
+                continue;
+            }
+            const float* xb = x + b * QK_K;
+            block_q8_K* dst = q8_t + static_cast<size_t>(b) * cur_b + i;
+            float amax = 0.0f;
+            for (int q = 0; q < 4; ++q) {
+                if (c64_in && !c64_in[c0 + q]) continue;
+                const float* xq = xb + q * 64;
+                __m256 maxv = _mm256_setzero_ps();
+                for (int j = 0; j < 64; j += 8) {
+                    maxv = _mm256_max_ps(maxv, _mm256_andnot_ps(sign_mask, _mm256_loadu_ps(xq + j)));
+                }
+                __m128 m128 = _mm_max_ps(_mm256_castps256_ps128(maxv), _mm256_extractf128_ps(maxv, 1));
+                m128 = _mm_max_ps(m128, _mm_movehl_ps(m128, m128));
+                m128 = _mm_max_ss(m128, _mm_shuffle_ps(m128, m128, 1));
+                float qmax = _mm_cvtss_f32(m128);
+                if (c64_out && qmax > 1e-4f) c64_out[c0 + q] = 1;
+                if (qmax > amax) amax = qmax;
+            }
+            if (amax < 1e-30f) {
+                dst->d = 0.0f;
+                for (int q = 0; q < 4; ++q) {
+                    if (!c64_in || c64_in[c0 + q]) {
+                        memset(dst->qs + q * 64, 0, 64);
+                        memset(dst->bsums + q * 4, 0, 8);
+                    }
+                }
+                continue;
+            }
+            const float iscale = 127.0f / amax;
+            dst->d = amax / 127.0f;
+            const __m256 v_is = _mm256_set1_ps(iscale);
+            for (int q = 0; q < 4; ++q) {
+                if (c64_in && !c64_in[c0 + q]) continue;
+                const int s_base = q * 4;
+                for (int ks = 0; ks < 4; ++ks) {
+                    const int s = s_base + ks;
+                    const float* xs = xb + s * 16;
+                    __m256i i0 = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(xs), v_is));
+                    __m256i i1 = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(xs + 8), v_is));
+                    __m128i p16_0 = _mm_packs_epi32(_mm256_castsi256_si128(i0), _mm256_extracti128_si256(i0, 1));
+                    __m128i p16_1 = _mm_packs_epi32(_mm256_castsi256_si128(i1), _mm256_extracti128_si256(i1, 1));
+                    _mm_storeu_si128((__m128i*)(dst->qs + s * 16), _mm_packs_epi16(p16_0, p16_1));
+                    __m128i sum16 = _mm_add_epi16(p16_0, p16_1);
+                    sum16 = _mm_hadd_epi16(sum16, sum16);
+                    sum16 = _mm_hadd_epi16(sum16, sum16);
+                    sum16 = _mm_hadd_epi16(sum16, sum16);
+                    dst->bsums[s] = static_cast<int16_t>(_mm_extract_epi16(sum16, 0));
+                }
             }
         }
     }
@@ -820,6 +1051,94 @@ static inline void dot_row_q3_k_q8k_t(
 }
 
 template <int B>
+static inline void dot_row_q3_k_vec1hs_q8k_t(
+    const block_q3_K* __restrict__ row_blocks,
+    const block_q8_K* __restrict__ q8_t,
+    int num_blocks,
+    float* __restrict__ out,
+    const uint8_t* __restrict__ blk_active = nullptr
+) {
+    const uint32_t kmask1 = 0x03030303;
+    const uint32_t kmask2 = 0x0f0f0f0f;
+    const __m256i mask3_256 = _mm256_set1_epi8(3);
+    const __m256i four_256 = _mm256_set1_epi8(4);
+    const __m256i zero_256 = _mm256_setzero_si256();
+    const __m256i offset_32 = _mm256_set1_epi16(32);
+    const __m256i shufs[4] = {
+        _mm256_set_epi8(3,2,3,2,3,2,3,2,3,2,3,2,3,2,3,2, 1,0,1,0,1,0,1,0,1,0,1,0,1,0,1,0),
+        _mm256_set_epi8(7,6,7,6,7,6,7,6,7,6,7,6,7,6,7,6, 5,4,5,4,5,4,5,4,5,4,5,4,5,4,5,4),
+        _mm256_set_epi8(11,10,11,10,11,10,11,10,11,10,11,10,11,10,11,10, 9,8,9,8,9,8,9,8,9,8,9,8,9,8,9,8),
+        _mm256_set_epi8(15,14,15,14,15,14,15,14,15,14,15,14,15,14,15,14, 13,12,13,12,13,12,13,12,13,12,13,12,13,12,13,12),
+    };
+
+    float sumf[B];
+    for (int i = 0; i < B; ++i) sumf[i] = 0.0f;
+
+    for (int b = 0; b < num_blocks; ++b) {
+        if (blk_active && !blk_active[b]) continue;
+        if (b + 2 < num_blocks) {
+            _mm_prefetch(reinterpret_cast<const char*>(row_blocks + b + 2), _MM_HINT_T0);
+        }
+        const block_q3_K* blk = row_blocks + b;
+        const block_q8_K* xbase = q8_t + static_cast<size_t>(b) * B;
+        const float d_all = ggml_fp16_to_fp32(blk->d);
+
+        uint32_t aux[4];
+        memcpy(aux, blk->scales, 12);
+        uint32_t tmp = aux[2];
+        aux[2] = ((aux[0] >> 4) & kmask2) | (((tmp >> 4) & kmask1) << 4);
+        aux[3] = ((aux[1] >> 4) & kmask2) | (((tmp >> 6) & kmask1) << 4);
+        aux[0] = (aux[0] & kmask2) | (((tmp >> 0) & kmask1) << 4);
+        aux[1] = (aux[1] & kmask2) | (((tmp >> 2) & kmask1) << 4);
+
+        const __m256i sc_16 = _mm256_sub_epi16(_mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i*)aux)), offset_32);
+        __m256i bsum_vec[B];
+        __m256i acc_i32[B];
+        for (int i = 0; i < B; ++i) {
+            bsum_vec[i] = _mm256_madd_epi16(sc_16, _mm256_loadu_si256((const __m256i*)xbase[i].bsums));
+            acc_i32[i] = _mm256_setzero_si256();
+        }
+
+        const __m256i hm32 = _mm256_loadu_si256((const __m256i*)blk->hmask);
+        const __m256i bcast_arr[2] = {
+            _mm256_permute4x64_epi64(sc_16, 0x44),
+            _mm256_permute4x64_epi64(sc_16, 0xEE)
+        };
+
+        uint8_t m = 1;
+        for (int h = 0; h < 2; ++h) {
+            const __m256i q32 = _mm256_loadu_si256((const __m256i*)(blk->qs + h * 32));
+            const __m256i sc_bcast = bcast_arr[h];
+            #pragma GCC unroll 4
+            for (int j = 0; j < 4; ++j) {
+                const __m256i v_m = _mm256_set1_epi8(static_cast<char>(m));
+                const __m256i q_j = _mm256_and_si256(_mm256_srli_epi16(q32, j * 2), mask3_256);
+                const __m256i no_hm = _mm256_cmpeq_epi8(_mm256_and_si256(hm32, v_m), zero_256);
+                const __m256i u_w = _mm256_add_epi8(q_j, _mm256_andnot_si256(no_hm, four_256));
+                const __m256i sc_vec = _mm256_shuffle_epi8(sc_bcast, shufs[j]);
+                const int qoff = h * 128 + j * 32;
+                for (int i = 0; i < B; ++i) {
+                    const __m256i xv = _mm256_loadu_si256((const __m256i*)(xbase[i].qs + qoff));
+                    const __m256i prod16 = _mm256_maddubs_epi16(u_w, xv);
+                    acc_i32[i] = _mm256_add_epi32(acc_i32[i], _mm256_madd_epi16(prod16, sc_vec));
+                }
+                m <<= 1;
+            }
+        }
+        __m256i corr_vec[B];
+        for (int i = 0; i < B; ++i) {
+            corr_vec[i] = _mm256_sub_epi32(acc_i32[i], _mm256_slli_epi32(bsum_vec[i], 2));
+        }
+        int32_t icorr[B];
+        hsum_vec_arr<B>(corr_vec, icorr);
+        for (int i = 0; i < B; ++i) {
+            sumf[i] += xbase[i].d * d_all * static_cast<float>(icorr[i]);
+        }
+    }
+    for (int i = 0; i < B; ++i) out[i] = sumf[i];
+}
+
+template <int B>
 static inline void dot_row_q4_k_q8k_t(
     const block_q4_K* __restrict__ row_blocks,
     const block_q8_K* __restrict__ q8_t,
@@ -955,6 +1274,156 @@ static inline void dot_row_q6_k_q8k_t(
 }
 
 template <int B>
+static inline void dot_row_q3_64_q8k_t(
+    const block_q3_64* __restrict__ row_blocks,
+    const block_q8_K* __restrict__ q8_t,
+    int num_c64,
+    float* __restrict__ out,
+    const uint8_t* __restrict__ c64_active = nullptr
+) {
+    const __m256i mask3_256 = _mm256_set1_epi8(3);
+    const __m256i four_256  = _mm256_set1_epi8(4);
+    const __m256i zero_256  = _mm256_setzero_si256();
+    const __m256i mask_bits_lo = _mm256_setr_epi8(
+        1,1,1,1,1,1,1,1, 2,2,2,2,2,2,2,2,
+        4,4,4,4,4,4,4,4, 8,8,8,8,8,8,8,8
+    );
+    const __m256i mask_bits_hi = _mm256_setr_epi8(
+        16,16,16,16,16,16,16,16, 32,32,32,32,32,32,32,32,
+        64,64,64,64,64,64,64,64, -128,-128,-128,-128,-128,-128,-128,-128
+    );
+
+    __m256 sumv[B];
+    float bscorr[B];
+    for (int i = 0; i < B; ++i) {
+        sumv[i] = _mm256_setzero_ps();
+        bscorr[i] = 0.0f;
+    }
+
+    for (int c = 0; c < num_c64; ++c) {
+        if (c64_active && !c64_active[c]) continue;
+        if (c + 4 < num_c64) {
+            _mm_prefetch(reinterpret_cast<const char*>(row_blocks + c + 4), _MM_HINT_T0);
+        }
+        const block_q3_64* blk = row_blocks + c;
+        const int b = c >> 2;
+        const int q_off = (c & 3) * 64;
+        const int b_off = (c & 3) * 4;
+        const block_q8_K* xbase = q8_t + static_cast<size_t>(b) * B;
+        const float d_w = ggml_fp16_to_fp32(blk->d);
+
+        const __m128i q128 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(blk->qs));
+        const __m256i lo32 = _mm256_and_si256(_mm256_set_m128i(_mm_srli_epi16(q128, 2), q128), mask3_256);
+        const __m256i hi32 = _mm256_and_si256(_mm256_set_m128i(_mm_srli_epi16(q128, 6), _mm_srli_epi16(q128, 4)), mask3_256);
+
+        uint64_t hm64;
+        memcpy(&hm64, blk->hmask, 8);
+        const __m256i hm_b = _mm256_set1_epi64x(static_cast<long long>(hm64));
+        const __m256i hm0 = _mm256_andnot_si256(_mm256_cmpeq_epi8(_mm256_and_si256(hm_b, mask_bits_lo), zero_256), four_256);
+        const __m256i hm1 = _mm256_andnot_si256(_mm256_cmpeq_epi8(_mm256_and_si256(hm_b, mask_bits_hi), zero_256), four_256);
+        const __m256i u0 = _mm256_or_si256(lo32, hm0);
+        const __m256i u1 = _mm256_or_si256(hi32, hm1);
+
+        const __m256i s_vec0 = _mm256_set_m128i(_mm_set1_epi16(static_cast<int16_t>(blk->scales[1])), _mm_set1_epi16(static_cast<int16_t>(blk->scales[0])));
+        const __m256i s_vec1 = _mm256_set_m128i(_mm_set1_epi16(static_cast<int16_t>(blk->scales[3])), _mm_set1_epi16(static_cast<int16_t>(blk->scales[2])));
+        int32_t sc4;
+        memcpy(&sc4, blk->scales, 4);
+        const __m128i sc_bs = _mm_cvtepi8_epi16(_mm_cvtsi32_si128(sc4));
+
+        for (int i = 0; i < B; ++i) {
+            const __m256i xv0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xbase[i].qs + q_off));
+            const __m256i xv1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xbase[i].qs + q_off + 32));
+            const __m256i acc = _mm256_add_epi32(
+                _mm256_madd_epi16(_mm256_maddubs_epi16(u0, xv0), s_vec0),
+                _mm256_madd_epi16(_mm256_maddubs_epi16(u1, xv1), s_vec1)
+            );
+            const __m128i bs_i64 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(xbase[i].bsums + b_off));
+            const __m128i bs2 = _mm_madd_epi16(sc_bs, bs_i64);
+            const int32_t ibsum = _mm_cvtsi128_si32(bs2) + _mm_extract_epi32(bs2, 1);
+            const float sc = d_w * xbase[i].d;
+            sumv[i] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(acc), _mm256_set1_ps(sc), sumv[i]);
+            bscorr[i] += sc * static_cast<float>(ibsum);
+        }
+    }
+    for (int i = 0; i < B; ++i) out[i] = hsum_f32_8(sumv[i]) - 4.0f * bscorr[i];
+}
+
+template <int B>
+static inline void dot_row_q3_64_list_q8k_t(
+    const block_q3_64* __restrict__ row_blocks,
+    const block_q8_K* __restrict__ q8_t,
+    const int* __restrict__ active_idx,
+    int n_active,
+    float* __restrict__ out
+) {
+    const __m256i mask3_256 = _mm256_set1_epi8(3);
+    const __m256i four_256  = _mm256_set1_epi8(4);
+    const __m256i zero_256  = _mm256_setzero_si256();
+    const __m256i mask_bits_lo = _mm256_setr_epi8(
+        1,1,1,1,1,1,1,1, 2,2,2,2,2,2,2,2,
+        4,4,4,4,4,4,4,4, 8,8,8,8,8,8,8,8
+    );
+    const __m256i mask_bits_hi = _mm256_setr_epi8(
+        16,16,16,16,16,16,16,16, 32,32,32,32,32,32,32,32,
+        64,64,64,64,64,64,64,64, -128,-128,-128,-128,-128,-128,-128,-128
+    );
+
+    __m256 sumv[B];
+    float bscorr[B];
+    for (int i = 0; i < B; ++i) {
+        sumv[i] = _mm256_setzero_ps();
+        bscorr[i] = 0.0f;
+    }
+
+    for (int k = 0; k < n_active; ++k) {
+        const int c = active_idx[k];
+        if (k + 2 < n_active) {
+            _mm_prefetch(reinterpret_cast<const char*>(row_blocks + active_idx[k + 2]), _MM_HINT_T0);
+        }
+        const block_q3_64* blk = row_blocks + c;
+        const int b = c >> 2;
+        const int q_off = (c & 3) * 64;
+        const int b_off = (c & 3) * 4;
+        const block_q8_K* xbase = q8_t + static_cast<size_t>(b) * B;
+        const float d_w = ggml_fp16_to_fp32(blk->d);
+
+        const __m128i q128 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(blk->qs));
+        const __m256i lo32 = _mm256_and_si256(_mm256_set_m128i(_mm_srli_epi16(q128, 2), q128), mask3_256);
+        const __m256i hi32 = _mm256_and_si256(_mm256_set_m128i(_mm_srli_epi16(q128, 6), _mm_srli_epi16(q128, 4)), mask3_256);
+
+        uint64_t hm64;
+        memcpy(&hm64, blk->hmask, 8);
+        const __m256i hm_b = _mm256_set1_epi64x(static_cast<long long>(hm64));
+        const __m256i hm0 = _mm256_andnot_si256(_mm256_cmpeq_epi8(_mm256_and_si256(hm_b, mask_bits_lo), zero_256), four_256);
+        const __m256i hm1 = _mm256_andnot_si256(_mm256_cmpeq_epi8(_mm256_and_si256(hm_b, mask_bits_hi), zero_256), four_256);
+        const __m256i u0 = _mm256_or_si256(lo32, hm0);
+        const __m256i u1 = _mm256_or_si256(hi32, hm1);
+
+        const __m256i s_vec0 = _mm256_set_m128i(_mm_set1_epi16(static_cast<int16_t>(blk->scales[1])), _mm_set1_epi16(static_cast<int16_t>(blk->scales[0])));
+        const __m256i s_vec1 = _mm256_set_m128i(_mm_set1_epi16(static_cast<int16_t>(blk->scales[3])), _mm_set1_epi16(static_cast<int16_t>(blk->scales[2])));
+        int32_t sc4;
+        memcpy(&sc4, blk->scales, 4);
+        const __m128i sc_bs = _mm_cvtepi8_epi16(_mm_cvtsi32_si128(sc4));
+
+        for (int i = 0; i < B; ++i) {
+            const __m256i xv0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xbase[i].qs + q_off));
+            const __m256i xv1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xbase[i].qs + q_off + 32));
+            const __m256i acc = _mm256_add_epi32(
+                _mm256_madd_epi16(_mm256_maddubs_epi16(u0, xv0), s_vec0),
+                _mm256_madd_epi16(_mm256_maddubs_epi16(u1, xv1), s_vec1)
+            );
+            const __m128i bs_i64 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(xbase[i].bsums + b_off));
+            const __m128i bs2 = _mm_madd_epi16(sc_bs, bs_i64);
+            const int32_t ibsum = _mm_cvtsi128_si32(bs2) + _mm_extract_epi32(bs2, 1);
+            const float sc = d_w * xbase[i].d;
+            sumv[i] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(acc), _mm256_set1_ps(sc), sumv[i]);
+            bscorr[i] += sc * static_cast<float>(ibsum);
+        }
+    }
+    for (int i = 0; i < B; ++i) out[i] = hsum_f32_8(sumv[i]) - 4.0f * bscorr[i];
+}
+
+template <int B>
 static inline void dot_row_dispatch_q8k_t(
     const void* __restrict__ w_ptr,
     int32_t dtype,
@@ -967,11 +1436,17 @@ static inline void dot_row_dispatch_q8k_t(
     if (dtype == 10) {
         dot_row_q2_k_q8k_t<B>(static_cast<const block_q2_K*>(w_ptr) + static_cast<size_t>(row) * num_blocks, q8_t, num_blocks, out, blk_active);
     } else if (dtype == 11) {
-        dot_row_q3_k_q8k_t<B>(static_cast<const block_q3_K*>(w_ptr) + static_cast<size_t>(row) * num_blocks, q8_t, num_blocks, out, blk_active);
+        if (g_q3k_kernel_mode == 1) {
+            dot_row_q3_k_vec1hs_q8k_t<B>(static_cast<const block_q3_K*>(w_ptr) + static_cast<size_t>(row) * num_blocks, q8_t, num_blocks, out, blk_active);
+        } else {
+            dot_row_q3_k_q8k_t<B>(static_cast<const block_q3_K*>(w_ptr) + static_cast<size_t>(row) * num_blocks, q8_t, num_blocks, out, blk_active);
+        }
     } else if (dtype == 12) {
         dot_row_q4_k_q8k_t<B>(static_cast<const block_q4_K*>(w_ptr) + static_cast<size_t>(row) * num_blocks, q8_t, num_blocks, out, blk_active);
     } else if (dtype == 14) {
         dot_row_q6_k_q8k_t<B>(static_cast<const block_q6_K*>(w_ptr) + static_cast<size_t>(row) * num_blocks, q8_t, num_blocks, out, blk_active);
+    } else if (dtype == 102) {
+        dot_row_q3_64_q8k_t<B>(static_cast<const block_q3_64*>(w_ptr) + static_cast<size_t>(row) * (num_blocks * 4), q8_t, num_blocks * 4, out, nullptr);
     } else {
         for (int i = 0; i < B; ++i) out[i] = 0.0f;
     }
@@ -3182,7 +3657,9 @@ struct UnifiedScratch {
     std::vector<float> act_batch;
     std::vector<block_q8_K> q8_t;
     std::vector<uint8_t> blk_active;
+    std::vector<uint8_t> cluster_active;
     std::vector<uint8_t> row_active;
+    std::vector<int> active_rows;
     std::vector<float> p_rank;
     std::vector<float> p_scores;
     std::vector<int> p_order;
@@ -3206,7 +3683,9 @@ struct UnifiedScratch {
         size_t need_q8 = static_cast<size_t>(max_blocks) * max_tile;
         if (q8_t.size() < need_q8) q8_t.resize(need_q8);
         if (blk_active.size() < static_cast<size_t>(max_blocks)) blk_active.resize(max_blocks);
+        if (cluster_active.size() < static_cast<size_t>(max_blocks * 4)) cluster_active.resize(max_blocks * 4);
         if (row_active.size() < static_cast<size_t>(d_ffn)) row_active.resize(d_ffn);
+        if (active_rows.size() < static_cast<size_t>(d_ffn)) active_rows.resize(d_ffn);
         size_t need_pr = static_cast<size_t>(max_tile) * max_rank;
         if (p_rank.size() < need_pr) p_rank.resize(need_pr);
         if (p_scores.size() < static_cast<size_t>(max_clusters)) p_scores.resize(max_clusters);
@@ -3249,12 +3728,34 @@ static inline int select_active_particle_rows(
     if (static_cast<int>(sc.p_scores.size()) < C) sc.p_scores.resize(C);
     if (static_cast<int>(sc.p_order.size()) < C) sc.p_order.resize(C);
 
-    for (int i = 0; i < B; ++i) {
-        const float* xi = x_norm + static_cast<size_t>(i) * d_model;
-        float* ri = sc.p_rank.data() + static_cast<size_t>(i) * R;
-        #pragma omp parallel for schedule(static) if (R >= 32)
-        for (int r = 0; r < R; ++r) {
-            ri[r] = dot_f32_avx2(pd.u_proj + static_cast<size_t>(r) * d_model, xi, d_model);
+    if (g_router_mode == 1) {
+        const int max_th = omp_get_max_threads();
+        const int nt_router = (max_th < 4) ? ((max_th > 0) ? max_th : 1) : 4;
+        #pragma omp parallel for collapse(2) schedule(static) num_threads(nt_router) if (R >= 32 && nt_router > 1)
+        for (int i = 0; i < B; ++i) {
+            for (int r = 0; r < R; ++r) {
+                const float* xi = x_norm + static_cast<size_t>(i) * d_model;
+                float* ri = sc.p_rank.data() + static_cast<size_t>(i) * R;
+                ri[r] = dot_f32_avx2(pd.u_proj + static_cast<size_t>(r) * d_model, xi, d_model);
+            }
+        }
+    } else if (g_router_mode == 2) {
+        #pragma omp parallel for collapse(2) schedule(static) if (R >= 32)
+        for (int i = 0; i < B; ++i) {
+            for (int r = 0; r < R; ++r) {
+                const float* xi = x_norm + static_cast<size_t>(i) * d_model;
+                float* ri = sc.p_rank.data() + static_cast<size_t>(i) * R;
+                ri[r] = dot_f32_avx2(pd.u_proj + static_cast<size_t>(r) * d_model, xi, d_model);
+            }
+        }
+    } else {
+        for (int i = 0; i < B; ++i) {
+            const float* xi = x_norm + static_cast<size_t>(i) * d_model;
+            float* ri = sc.p_rank.data() + static_cast<size_t>(i) * R;
+            #pragma omp parallel for schedule(static) if (R >= 32)
+            for (int r = 0; r < R; ++r) {
+                ri[r] = dot_f32_avx2(pd.u_proj + static_cast<size_t>(r) * d_model, xi, d_model);
+            }
         }
     }
 
@@ -3288,6 +3789,8 @@ static inline int select_active_particle_rows(
     );
 
     memset(sc.row_active.data(), 0, static_cast<size_t>(d_ffn));
+    if (static_cast<int>(sc.cluster_active.size()) < C) sc.cluster_active.resize(C);
+    memset(sc.cluster_active.data(), 0, static_cast<size_t>(C));
     const float target = pd.energy_keep * total_score;
     float cum = 0.0f;
     int kept_clusters = 0;
@@ -3298,9 +3801,13 @@ static inline int select_active_particle_rows(
         if (pd.perm) {
             for (int r = row_start; r < row_end; ++r) {
                 const int mapped = pd.perm[r];
-                if (mapped >= 0 && mapped < d_ffn) sc.row_active[mapped] = 1;
+                if (mapped >= 0 && mapped < d_ffn) {
+                    sc.row_active[mapped] = 1;
+                    sc.cluster_active[mapped / 64] = 1;
+                }
             }
         } else {
+            sc.cluster_active[c] = 1;
             for (int r = row_start; r < row_end; ++r) sc.row_active[r] = 1;
         }
         cum += sc.p_scores[c];
@@ -3352,23 +3859,61 @@ static void unified_run_layer_tile(
     if (lw.q_ptr && lw.k_ptr && lw.v_ptr) {
         quantize_batch_q8_K_transposed(sc.x_norm.data(), d_model, B, sc.q8_t.data(), nullptr);
         const int total_qkv = q_dim + kv_dim + kv_dim;
-        #pragma omp parallel for schedule(static)
-        for (int row = 0; row < total_qkv; ++row) {
-            float out[B];
-            if (row < q_dim) {
-                dot_row_dispatch_q8k_t<B>(lw.q_ptr, lw.q_dt, row, sc.q8_t.data(), nb_model, out);
-                const float bias = lw.qb_ptr ? lw.qb_ptr[row] : 0.0f;
-                for (int i = 0; i < B; ++i) sc.q_batch[static_cast<size_t>(i) * q_dim + row] = out[i] + bias;
-            } else if (row < q_dim + kv_dim) {
-                const int kr = row - q_dim;
-                dot_row_dispatch_q8k_t<B>(lw.k_ptr, lw.k_dt, kr, sc.q8_t.data(), nb_model, out);
-                const float bias = lw.kb_ptr ? lw.kb_ptr[kr] : 0.0f;
-                for (int i = 0; i < B; ++i) sc.k_batch[static_cast<size_t>(i) * kv_dim + kr] = out[i] + bias;
-            } else {
-                const int vr = row - q_dim - kv_dim;
-                dot_row_dispatch_q8k_t<B>(lw.v_ptr, lw.v_dt, vr, sc.q8_t.data(), nb_model, out);
-                const float bias = lw.vb_ptr ? lw.vb_ptr[vr] : 0.0f;
-                for (int i = 0; i < B; ++i) sc.v_batch[static_cast<size_t>(i) * kv_dim + vr] = out[i] + bias;
+        if (g_qkv_mode == 1) {
+            using QkvDispatchFn = void (*)(const void*, int, int, const block_q8_K*, int, float*, const uint8_t*);
+            QkvDispatchFn qkv_fn_opaque = nullptr;
+            if constexpr (B != 1 && B != 8) {
+                qkv_fn_opaque = &dot_row_dispatch_q8k_t<B>;
+                __asm__ volatile("" : "+r"(qkv_fn_opaque));
+            }
+            #pragma omp parallel for schedule(dynamic, 64)
+            for (int idx = 0; idx < total_qkv; ++idx) {
+                const void* w_ptr;
+                int w_dt;
+                int w_row;
+                const float* b_ptr;
+                float* dst_base;
+                int dst_stride;
+                if (idx < kv_dim) {
+                    w_ptr = lw.v_ptr; w_dt = lw.v_dt; w_row = idx;
+                    b_ptr = lw.vb_ptr; dst_base = sc.v_batch.data(); dst_stride = kv_dim;
+                } else if (idx < kv_dim + kv_dim) {
+                    const int kr = idx - kv_dim;
+                    w_ptr = lw.k_ptr; w_dt = lw.k_dt; w_row = kr;
+                    b_ptr = lw.kb_ptr; dst_base = sc.k_batch.data(); dst_stride = kv_dim;
+                } else {
+                    const int qr = idx - kv_dim - kv_dim;
+                    w_ptr = lw.q_ptr; w_dt = lw.q_dt; w_row = qr;
+                    b_ptr = lw.qb_ptr; dst_base = sc.q_batch.data(); dst_stride = q_dim;
+                }
+                float out[B];
+                if constexpr (B == 1 || B == 8) {
+                    dot_row_dispatch_q8k_t<B>(w_ptr, w_dt, w_row, sc.q8_t.data(), nb_model, out);
+                } else {
+                    qkv_fn_opaque(w_ptr, w_dt, w_row, sc.q8_t.data(), nb_model, out, nullptr);
+                }
+                const float bias = b_ptr ? b_ptr[w_row] : 0.0f;
+                for (int i = 0; i < B; ++i) dst_base[static_cast<size_t>(i) * dst_stride + w_row] = out[i] + bias;
+            }
+        } else {
+            #pragma omp parallel for schedule(static)
+            for (int row = 0; row < total_qkv; ++row) {
+                float out[B];
+                if (row < q_dim) {
+                    dot_row_dispatch_q8k_t<B>(lw.q_ptr, lw.q_dt, row, sc.q8_t.data(), nb_model, out);
+                    const float bias = lw.qb_ptr ? lw.qb_ptr[row] : 0.0f;
+                    for (int i = 0; i < B; ++i) sc.q_batch[static_cast<size_t>(i) * q_dim + row] = out[i] + bias;
+                } else if (row < q_dim + kv_dim) {
+                    const int kr = row - q_dim;
+                    dot_row_dispatch_q8k_t<B>(lw.k_ptr, lw.k_dt, kr, sc.q8_t.data(), nb_model, out);
+                    const float bias = lw.kb_ptr ? lw.kb_ptr[kr] : 0.0f;
+                    for (int i = 0; i < B; ++i) sc.k_batch[static_cast<size_t>(i) * kv_dim + kr] = out[i] + bias;
+                } else {
+                    const int vr = row - q_dim - kv_dim;
+                    dot_row_dispatch_q8k_t<B>(lw.v_ptr, lw.v_dt, vr, sc.q8_t.data(), nb_model, out);
+                    const float bias = lw.vb_ptr ? lw.vb_ptr[vr] : 0.0f;
+                    for (int i = 0; i < B; ++i) sc.v_batch[static_cast<size_t>(i) * kv_dim + vr] = out[i] + bias;
+                }
             }
         }
     }
@@ -3495,31 +4040,69 @@ static void unified_run_layer_tile(
                     stats_out[0] += static_cast<uint64_t>(kept_rows) * B;
                     stats_out[1] += static_cast<uint64_t>(d_ffn) * B;
                 }
-                #pragma omp parallel for schedule(guided)
-                for (int row = 0; row < d_ffn; ++row) {
-                    if (!sc.row_active[row]) {
-                        for (int i = 0; i < B; ++i) sc.act_batch[static_cast<size_t>(i) * d_ffn + row] = 0.0f;
-                        continue;
+                if (g_compact_gate_up) {
+                    memset(sc.act_batch.data(), 0, static_cast<size_t>(B) * d_ffn * sizeof(float));
+                    int n_act_rows = 0;
+                    for (int row = 0; row < d_ffn; ++row) {
+                        if (sc.row_active[row]) sc.active_rows[n_act_rows++] = row;
                     }
-                    float g[B];
-                    dot_row_dispatch_q8k_t<B>(lw.gate_ptr, lw.gate_dt, row, sc.q8_t.data(), nb_model, g);
-                    float g_max = -1e30f;
-                    for (int i = 0; i < B; ++i) {
-                        if (g[i] > g_max) g_max = g[i];
-                    }
-                    if (g_max < gate_threshold) {
-                        for (int i = 0; i < B; ++i) sc.act_batch[static_cast<size_t>(i) * d_ffn + row] = 0.0f;
-                        continue;
-                    }
-                    float u[B];
-                    dot_row_dispatch_q8k_t<B>(lw.up_ptr, lw.up_dt, row, sc.q8_t.data(), nb_model, u);
-                    for (int i = 0; i < B; ++i) {
-                        if (g[i] < gate_threshold) {
-                            sc.act_batch[static_cast<size_t>(i) * d_ffn + row] = 0.0f;
-                        } else {
-                            const float silu = g[i] / (1.0f + std::exp(-g[i]));
-                            sc.act_batch[static_cast<size_t>(i) * d_ffn + row] = silu * u[i];
+                    if (n_act_rows > 0) {
+                        #pragma omp parallel for schedule(static)
+                        for (int idx = 0; idx < n_act_rows; ++idx) {
+                            const int row = sc.active_rows[idx];
+                            float g[B];
+                            dot_row_dispatch_q8k_t<B>(lw.gate_ptr, lw.gate_dt, row, sc.q8_t.data(), nb_model, g);
+                            float g_max = -1e30f;
+                            for (int i = 0; i < B; ++i) {
+                                if (g[i] > g_max) g_max = g[i];
+                            }
+                            if (g_max < gate_threshold) continue;
+                            float u[B];
+                            dot_row_dispatch_q8k_t<B>(lw.up_ptr, lw.up_dt, row, sc.q8_t.data(), nb_model, u);
+                            for (int i = 0; i < B; ++i) {
+                                if (g[i] >= gate_threshold) {
+                                    const float silu = g[i] / (1.0f + std::exp(-g[i]));
+                                    sc.act_batch[static_cast<size_t>(i) * d_ffn + row] = silu * u[i];
+                                }
+                            }
                         }
+                    }
+                } else {
+                    auto run_gateup_row = [&](int row) {
+                        if (!sc.row_active[row]) {
+                            for (int i = 0; i < B; ++i) sc.act_batch[static_cast<size_t>(i) * d_ffn + row] = 0.0f;
+                            return;
+                        }
+                        float g[B];
+                        dot_row_dispatch_q8k_t<B>(lw.gate_ptr, lw.gate_dt, row, sc.q8_t.data(), nb_model, g);
+                        float g_max = -1e30f;
+                        for (int i = 0; i < B; ++i) {
+                            if (g[i] > g_max) g_max = g[i];
+                        }
+                        if (g_max < gate_threshold) {
+                            for (int i = 0; i < B; ++i) sc.act_batch[static_cast<size_t>(i) * d_ffn + row] = 0.0f;
+                            return;
+                        }
+                        float u[B];
+                        dot_row_dispatch_q8k_t<B>(lw.up_ptr, lw.up_dt, row, sc.q8_t.data(), nb_model, u);
+                        for (int i = 0; i < B; ++i) {
+                            if (g[i] < gate_threshold) {
+                                sc.act_batch[static_cast<size_t>(i) * d_ffn + row] = 0.0f;
+                            } else {
+                                const float silu = g[i] / (1.0f + std::exp(-g[i]));
+                                sc.act_batch[static_cast<size_t>(i) * d_ffn + row] = silu * u[i];
+                            }
+                        }
+                    };
+                    if (g_gateup_sched_mode == 1) {
+                        #pragma omp parallel for schedule(dynamic, 64)
+                        for (int row = 0; row < d_ffn; ++row) run_gateup_row(row);
+                    } else if (g_gateup_sched_mode == 2) {
+                        #pragma omp parallel for schedule(dynamic, 256)
+                        for (int row = 0; row < d_ffn; ++row) run_gateup_row(row);
+                    } else {
+                        #pragma omp parallel for schedule(guided)
+                        for (int row = 0; row < d_ffn; ++row) run_gateup_row(row);
                     }
                 }
             } else {
@@ -3558,14 +4141,619 @@ static void unified_run_layer_tile(
 
         // 6. Block-Sparse Down Projection + Direct In-Place Residual Add
         if (lw.down_ptr) {
-            uint8_t* active_mask = (use_particle_mask || gate_threshold > -1e8f) ? sc.blk_active.data() : nullptr;
-            quantize_batch_q8_K_transposed(sc.act_batch.data(), d_ffn, B, sc.q8_t.data(), active_mask);
-            #pragma omp parallel for schedule(static)
-            for (int row = 0; row < d_model; ++row) {
-                float out[B];
-                dot_row_dispatch_q8k_t<B>(lw.down_ptr, lw.down_dt, row, sc.q8_t.data(), nb_ffn, out, active_mask);
+            if (lw.down_dt == 102) {
+                const int num_c64 = d_ffn / 64;
+                const uint8_t* active_c64 = nullptr;
+                if (use_particle_mask) {
+                    quantize_batch_q8_K_transposed_c64(sc.act_batch.data(), d_ffn, B, sc.q8_t.data(), sc.cluster_active.data());
+                    active_c64 = sc.cluster_active.data();
+                } else if (gate_threshold > -1e8f) {
+                    quantize_batch_q8_K_transposed_c64(sc.act_batch.data(), d_ffn, B, sc.q8_t.data(), nullptr, sc.cluster_active.data());
+                    active_c64 = sc.cluster_active.data();
+                } else {
+                    quantize_batch_q8_K_transposed(sc.act_batch.data(), d_ffn, B, sc.q8_t.data(), nullptr);
+                }
+                if (active_c64) {
+                    int active_list[512];
+                    int n_act = 0;
+                    for (int c = 0; c < num_c64 && n_act < 512; ++c) {
+                        if (active_c64[c]) active_list[n_act++] = c;
+                    }
+                    #pragma omp parallel for schedule(static)
+                    for (int row = 0; row < d_model; ++row) {
+                        float out[B];
+                        dot_row_q3_64_list_q8k_t<B>(static_cast<const block_q3_64*>(lw.down_ptr) + static_cast<size_t>(row) * num_c64, sc.q8_t.data(), active_list, n_act, out);
+                        for (int i = 0; i < B; ++i) {
+                            x_tile[static_cast<size_t>(i) * d_model + row] += out[i];
+                        }
+                    }
+                } else {
+                    #pragma omp parallel for schedule(static)
+                    for (int row = 0; row < d_model; ++row) {
+                        float out[B];
+                        dot_row_q3_64_q8k_t<B>(static_cast<const block_q3_64*>(lw.down_ptr) + static_cast<size_t>(row) * num_c64, sc.q8_t.data(), num_c64, out, nullptr);
+                        for (int i = 0; i < B; ++i) {
+                            x_tile[static_cast<size_t>(i) * d_model + row] += out[i];
+                        }
+                    }
+                }
+            } else {
+                uint8_t* active_mask = (use_particle_mask || gate_threshold > -1e8f) ? sc.blk_active.data() : nullptr;
+                quantize_batch_q8_K_transposed(sc.act_batch.data(), d_ffn, B, sc.q8_t.data(), active_mask);
+                #pragma omp parallel for schedule(static)
+                for (int row = 0; row < d_model; ++row) {
+                    float out[B];
+                    dot_row_dispatch_q8k_t<B>(lw.down_ptr, lw.down_dt, row, sc.q8_t.data(), nb_ffn, out, active_mask);
+                    for (int i = 0; i < B; ++i) {
+                        x_tile[static_cast<size_t>(i) * d_model + row] += out[i];
+                    }
+                }
+            }
+        }
+    }
+}
+
+template <int B>
+static inline void quantize_q8k_block_slice(
+    const float* __restrict__ x_batch,
+    int in_dim,
+    int b,
+    block_q8_K* __restrict__ q8_t,
+    uint8_t* __restrict__ blk_active
+) {
+    const __m256 sign_mask = _mm256_set1_ps(-0.0f);
+    uint8_t any_act = 0;
+    for (int i = 0; i < B; ++i) {
+        const float* xb = x_batch + static_cast<size_t>(i) * in_dim + b * QK_K;
+        block_q8_K* dst = q8_t + static_cast<size_t>(b) * B + i;
+        __m256 maxv = _mm256_setzero_ps();
+        for (int j = 0; j < QK_K; j += 8) {
+            __m256 v = _mm256_andnot_ps(sign_mask, _mm256_loadu_ps(xb + j));
+            maxv = _mm256_max_ps(maxv, v);
+        }
+        __m128 m128 = _mm_max_ps(_mm256_castps256_ps128(maxv), _mm256_extractf128_ps(maxv, 1));
+        m128 = _mm_max_ps(m128, _mm_movehl_ps(m128, m128));
+        m128 = _mm_max_ss(m128, _mm_shuffle_ps(m128, m128, 1));
+        float amax = _mm_cvtss_f32(m128);
+        if (amax < 1e-30f) {
+            dst->d = 0.0f;
+            memset(dst->qs, 0, sizeof(dst->qs));
+            memset(dst->bsums, 0, sizeof(dst->bsums));
+            continue;
+        }
+        if (amax > 1e-4f) any_act = 1;
+        const float iscale = 127.0f / amax;
+        dst->d = amax / 127.0f;
+        const __m256 v_is = _mm256_set1_ps(iscale);
+        for (int s = 0; s < 16; ++s) {
+            const float* xs = xb + s * 16;
+            __m256i i0 = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(xs), v_is));
+            __m256i i1 = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(xs + 8), v_is));
+            __m128i p16_0 = _mm_packs_epi32(_mm256_castsi256_si128(i0), _mm256_extracti128_si256(i0, 1));
+            __m128i p16_1 = _mm_packs_epi32(_mm256_castsi256_si128(i1), _mm256_extracti128_si256(i1, 1));
+            _mm_storeu_si128((__m128i*)(dst->qs + s * 16), _mm_packs_epi16(p16_0, p16_1));
+            __m128i sum16 = _mm_add_epi16(p16_0, p16_1);
+            sum16 = _mm_hadd_epi16(sum16, sum16);
+            sum16 = _mm_hadd_epi16(sum16, sum16);
+            sum16 = _mm_hadd_epi16(sum16, sum16);
+            dst->bsums[s] = static_cast<int16_t>(_mm_extract_epi16(sum16, 0));
+        }
+    }
+    if (blk_active) blk_active[b] = any_act;
+}
+
+static inline void router_finish_from_rank(
+    const ParticleLayerDescC& pd,
+    int B,
+    int d_ffn,
+    UnifiedScratch& sc,
+    uint64_t* stats_out
+) {
+    const int R = pd.rank;
+    const int C = pd.n_clusters;
+    const int CS = pd.cluster_size;
+    float total_score = 0.0f;
+    for (int c = 0; c < C; ++c) {
+        const float* vc = pd.v_proj + static_cast<size_t>(c) * R;
+        const float vb = pd.v_bias ? pd.v_bias[c] : 0.0f;
+        float best = 0.0f;
+        for (int i = 0; i < B; ++i) {
+            const float* ri = sc.p_rank.data() + static_cast<size_t>(i) * R;
+            float s = vb;
+            for (int r = 0; r < R; ++r) s += vc[r] * ri[r];
+            if (s > best) best = s;
+        }
+        sc.p_scores[c] = best;
+        sc.p_order[c] = c;
+        total_score += best;
+    }
+    int k_min = static_cast<int>(std::ceil(pd.min_keep_frac * static_cast<float>(C)));
+    int k_max = static_cast<int>(std::ceil(pd.max_keep_frac * static_cast<float>(C)));
+    if (k_min < 1) k_min = 1;
+    if (k_max > C) k_max = C;
+    if (k_max < k_min) k_max = k_min;
+
+    std::partial_sort(
+        sc.p_order.begin(),
+        sc.p_order.begin() + k_max,
+        sc.p_order.begin() + C,
+        [&](int a, int b) { return sc.p_scores[a] > sc.p_scores[b]; }
+    );
+
+    memset(sc.row_active.data(), 0, static_cast<size_t>(d_ffn));
+    memset(sc.cluster_active.data(), 0, static_cast<size_t>(C));
+    const float target = pd.energy_keep * total_score;
+    float cum = 0.0f;
+    int kept_clusters = 0;
+    for (int idx = 0; idx < k_max; ++idx) {
+        const int c = sc.p_order[idx];
+        const int row_start = c * CS;
+        const int row_end = (row_start + CS < d_ffn) ? (row_start + CS) : d_ffn;
+        if (pd.perm) {
+            for (int r = row_start; r < row_end; ++r) {
+                const int mapped = pd.perm[r];
+                if (mapped >= 0 && mapped < d_ffn) {
+                    sc.row_active[mapped] = 1;
+                    sc.cluster_active[mapped / 64] = 1;
+                }
+            }
+        } else {
+            sc.cluster_active[c] = 1;
+            for (int r = row_start; r < row_end; ++r) sc.row_active[r] = 1;
+        }
+        cum += sc.p_scores[c];
+        kept_clusters++;
+        if (kept_clusters >= k_min && total_score > 1e-6f && cum >= target) break;
+    }
+    if (stats_out) {
+        stats_out[0] += static_cast<uint64_t>(kept_clusters * CS) * B;
+        stats_out[1] += static_cast<uint64_t>(d_ffn) * B;
+    }
+}
+
+static __attribute__((noinline)) float calc_inv_rms_exact_f32(
+    const float* __restrict__ x,
+    int dim,
+    float eps
+) {
+    float sum_sq = 0.0f;
+    #pragma omp simd reduction(+:sum_sq)
+    for (int i = 0; i < dim; ++i) {
+        sum_sq += x[i] * x[i];
+    }
+    return 1.0f / std::sqrt((sum_sq / static_cast<float>(dim)) + eps);
+}
+
+// Persistent-team per-layer execution (must be entered inside an existing #pragma omp parallel region).
+// COOP=false: Strategy A (serial norms/quant/RoPE/Router on master).
+// COOP=true : Strategy B (cooperative norms/quant/RoPE/Router u_proj across team).
+template <int B, bool COOP>
+static __attribute__((noinline)) void unified_run_layer_persistent_tile(
+    const LayerDescC& lw,
+    float* __restrict__ x_tile,
+    float* __restrict__ k_layer,
+    float* __restrict__ v_layer,
+    const float* __restrict__ cos_tile,
+    const float* __restrict__ sin_tile,
+    int tile_start_pos,
+    int max_ctx,
+    int d_model,
+    int n_heads,
+    int n_kv_heads,
+    int head_dim,
+    int d_ffn,
+    float eps,
+    float gate_threshold,
+    UnifiedScratch& sc,
+    const ParticleLayerDescC* p_desc,
+    uint64_t* stats_out
+) {
+    const int q_dim = n_heads * head_dim;
+    const int kv_dim = n_kv_heads * head_dim;
+    const int half_dim = head_dim / 2;
+    const int nb_model = d_model / QK_K;
+    const int nb_q = q_dim / QK_K;
+    const int nb_ffn = d_ffn / QK_K;
+
+    // 1. Attention RMSNorm + QKV Q8_K quantization (entry invariant: x_tile complete)
+    if (lw.q_ptr && lw.k_ptr && lw.v_ptr) {
+        if constexpr (COOP) {
+            float inv_rms[B];
+            if (lw.an_ptr) {
                 for (int i = 0; i < B; ++i) {
-                    x_tile[static_cast<size_t>(i) * d_model + row] += out[i];
+                    inv_rms[i] = calc_inv_rms_exact_f32(x_tile + static_cast<size_t>(i) * d_model, d_model, eps);
+                }
+            }
+            #pragma omp for schedule(static)
+            for (int b = 0; b < nb_model; ++b) {
+                for (int i = 0; i < B; ++i) {
+                    const float* src = x_tile + static_cast<size_t>(i) * d_model + b * QK_K;
+                    float* dst = sc.x_norm.data() + static_cast<size_t>(i) * d_model + b * QK_K;
+                    if (lw.an_ptr) {
+                        const float rms = inv_rms[i];
+                        const float* w = lw.an_ptr + b * QK_K;
+                        #pragma omp simd
+                        for (int k = 0; k < QK_K; ++k) dst[k] = (src[k] * rms) * w[k];
+                    } else {
+                        memcpy(dst, src, static_cast<size_t>(QK_K) * sizeof(float));
+                    }
+                }
+                quantize_q8k_block_slice<B>(sc.x_norm.data(), d_model, b, sc.q8_t.data(), nullptr);
+            }
+        } else {
+            #pragma omp master
+            {
+                for (int i = 0; i < B; ++i) {
+                    const float* src = x_tile + static_cast<size_t>(i) * d_model;
+                    float* dst = sc.x_norm.data() + static_cast<size_t>(i) * d_model;
+                    if (lw.an_ptr) rms_norm_f32(src, lw.an_ptr, dst, d_model, eps);
+                    else memcpy(dst, src, static_cast<size_t>(d_model) * sizeof(float));
+                }
+                quantize_batch_q8_K_transposed(sc.x_norm.data(), d_model, B, sc.q8_t.data(), nullptr);
+            }
+            #pragma omp barrier
+        }
+
+        const int total_qkv = q_dim + kv_dim + kv_dim;
+        #pragma omp for schedule(static)
+        for (int row = 0; row < total_qkv; ++row) {
+            float out[B];
+            if (row < q_dim) {
+                dot_row_dispatch_q8k_t<B>(lw.q_ptr, lw.q_dt, row, sc.q8_t.data(), nb_model, out);
+                const float bias = lw.qb_ptr ? lw.qb_ptr[row] : 0.0f;
+                for (int i = 0; i < B; ++i) sc.q_batch[static_cast<size_t>(i) * q_dim + row] = out[i] + bias;
+            } else if (row < q_dim + kv_dim) {
+                const int kr = row - q_dim;
+                dot_row_dispatch_q8k_t<B>(lw.k_ptr, lw.k_dt, kr, sc.q8_t.data(), nb_model, out);
+                const float bias = lw.kb_ptr ? lw.kb_ptr[kr] : 0.0f;
+                for (int i = 0; i < B; ++i) sc.k_batch[static_cast<size_t>(i) * kv_dim + kr] = out[i] + bias;
+            } else {
+                const int vr = row - q_dim - kv_dim;
+                dot_row_dispatch_q8k_t<B>(lw.v_ptr, lw.v_dt, vr, sc.q8_t.data(), nb_model, out);
+                const float bias = lw.vb_ptr ? lw.vb_ptr[vr] : 0.0f;
+                for (int i = 0; i < B; ++i) sc.v_batch[static_cast<size_t>(i) * kv_dim + vr] = out[i] + bias;
+            }
+        }
+    }
+
+    // 2. RoPE + KV Cache Update
+    if constexpr (COOP) {
+        const int total_rope_heads = B * (n_heads + n_kv_heads);
+        #pragma omp for schedule(static)
+        for (int idx = 0; idx < total_rope_heads; ++idx) {
+            if (idx < B * n_heads) {
+                const int i = idx / n_heads;
+                const int h = idx % n_heads;
+                const float* ct = cos_tile + static_cast<size_t>(i) * half_dim;
+                const float* st = sin_tile + static_cast<size_t>(i) * half_dim;
+                float* qh = sc.q_batch.data() + static_cast<size_t>(i) * q_dim + h * head_dim;
+                for (int d = 0; d < half_dim; ++d) {
+                    const float x0 = qh[d], x1 = qh[d + half_dim];
+                    qh[d] = x0 * ct[d] - x1 * st[d];
+                    qh[d + half_dim] = x0 * st[d] + x1 * ct[d];
+                }
+            } else {
+                const int kidx = idx - B * n_heads;
+                const int i = kidx / n_kv_heads;
+                const int h = kidx % n_kv_heads;
+                const float* ct = cos_tile + static_cast<size_t>(i) * half_dim;
+                const float* st = sin_tile + static_cast<size_t>(i) * half_dim;
+                float* kh = sc.k_batch.data() + static_cast<size_t>(i) * kv_dim + h * head_dim;
+                for (int d = 0; d < half_dim; ++d) {
+                    const float x0 = kh[d], x1 = kh[d + half_dim];
+                    kh[d] = x0 * ct[d] - x1 * st[d];
+                    kh[d + half_dim] = x0 * st[d] + x1 * ct[d];
+                }
+                const int pos_i = tile_start_pos + i;
+                if (pos_i < max_ctx) {
+                    const float* vh = sc.v_batch.data() + static_cast<size_t>(i) * kv_dim + h * head_dim;
+                    const size_t dst_off = (static_cast<size_t>(pos_i) * n_kv_heads + h) * head_dim;
+                    memcpy(k_layer + dst_off, kh, static_cast<size_t>(head_dim) * sizeof(float));
+                    memcpy(v_layer + dst_off, vh, static_cast<size_t>(head_dim) * sizeof(float));
+                }
+            }
+        }
+    } else {
+        #pragma omp master
+        {
+            for (int i = 0; i < B; ++i) {
+                const float* ct = cos_tile + static_cast<size_t>(i) * half_dim;
+                const float* st = sin_tile + static_cast<size_t>(i) * half_dim;
+                float* q_tok = sc.q_batch.data() + static_cast<size_t>(i) * q_dim;
+                float* k_tok = sc.k_batch.data() + static_cast<size_t>(i) * kv_dim;
+                float* v_tok = sc.v_batch.data() + static_cast<size_t>(i) * kv_dim;
+                for (int h = 0; h < n_heads; ++h) {
+                    float* qh = q_tok + h * head_dim;
+                    for (int d = 0; d < half_dim; ++d) {
+                        const float x0 = qh[d], x1 = qh[d + half_dim];
+                        qh[d] = x0 * ct[d] - x1 * st[d];
+                        qh[d + half_dim] = x0 * st[d] + x1 * ct[d];
+                    }
+                }
+                for (int h = 0; h < n_kv_heads; ++h) {
+                    float* kh = k_tok + h * head_dim;
+                    for (int d = 0; d < half_dim; ++d) {
+                        const float x0 = kh[d], x1 = kh[d + half_dim];
+                        kh[d] = x0 * ct[d] - x1 * st[d];
+                        kh[d + half_dim] = x0 * st[d] + x1 * ct[d];
+                    }
+                }
+                const int pos_i = tile_start_pos + i;
+                if (pos_i < max_ctx) {
+                    memcpy(k_layer + static_cast<size_t>(pos_i) * kv_dim, k_tok, static_cast<size_t>(kv_dim) * sizeof(float));
+                    memcpy(v_layer + static_cast<size_t>(pos_i) * kv_dim, v_tok, static_cast<size_t>(kv_dim) * sizeof(float));
+                }
+            }
+        }
+        #pragma omp barrier
+    }
+
+    // 2b. GQA FlashAttention
+    {
+        const int kv_group_size = (n_kv_heads > 0) ? (n_heads / n_kv_heads) : 1;
+        const float attn_scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+        constexpr int TILE_SIZE = 64;
+        const int total_attn_tasks = B * n_heads;
+        #pragma omp for schedule(static)
+        for (int idx = 0; idx < total_attn_tasks; ++idx) {
+            const int i = idx / n_heads;
+            const int h = idx % n_heads;
+            const int pos_i = tile_start_pos + i;
+            const int seq_len = (pos_i + 1 < max_ctx) ? (pos_i + 1) : max_ctx;
+            if (seq_len <= 0) continue;
+            const int kv_h = h / kv_group_size;
+            const float* q_h = sc.q_batch.data() + static_cast<size_t>(i) * q_dim + h * head_dim;
+            float* out_h = sc.attn_out.data() + static_cast<size_t>(i) * q_dim + h * head_dim;
+
+            float m_prev = -1e30f;
+            float l_prev = 0.0f;
+            for (int d = 0; d < head_dim; ++d) out_h[d] = 0.0f;
+            float tile_scores[TILE_SIZE];
+
+            for (int tile_start = 0; tile_start < seq_len; tile_start += TILE_SIZE) {
+                const int tile_end = (tile_start + TILE_SIZE < seq_len) ? (tile_start + TILE_SIZE) : seq_len;
+                const int cur_tile_len = tile_end - tile_start;
+                float m_tile = -1e30f;
+                for (int t = 0; t < cur_tile_len; ++t) {
+                    const int p = tile_start + t;
+                    const float* k_hp = k_layer + (static_cast<size_t>(p) * n_kv_heads + kv_h) * head_dim;
+                    float dot = 0.0f;
+                    #pragma omp simd reduction(+:dot)
+                    for (int d = 0; d < head_dim; ++d) dot += q_h[d] * k_hp[d];
+                    const float s = dot * attn_scale;
+                    tile_scores[t] = s;
+                    if (s > m_tile) m_tile = s;
+                }
+                const float m_new = (m_prev > m_tile) ? m_prev : m_tile;
+                const float alpha = (m_prev > -1e20f) ? std::exp(m_prev - m_new) : 0.0f;
+                l_prev *= alpha;
+                for (int d = 0; d < head_dim; ++d) out_h[d] *= alpha;
+                for (int t = 0; t < cur_tile_len; ++t) {
+                    const int p = tile_start + t;
+                    const float exp_val = std::exp(tile_scores[t] - m_new);
+                    l_prev += exp_val;
+                    const float* v_hp = v_layer + (static_cast<size_t>(p) * n_kv_heads + kv_h) * head_dim;
+                    #pragma omp simd
+                    for (int d = 0; d < head_dim; ++d) out_h[d] += exp_val * v_hp[d];
+                }
+                m_prev = m_new;
+            }
+            if (l_prev > 0.0f) {
+                const float inv_l = 1.0f / l_prev;
+                for (int d = 0; d < head_dim; ++d) out_h[d] *= inv_l;
+            }
+        }
+    }
+
+    // 3. Attention Output Projection + Residual Add
+    if (lw.ao_ptr) {
+        if constexpr (COOP) {
+            #pragma omp for schedule(static)
+            for (int b = 0; b < nb_q; ++b) {
+                quantize_q8k_block_slice<B>(sc.attn_out.data(), q_dim, b, sc.q8_t.data(), nullptr);
+            }
+        } else {
+            #pragma omp master
+            { quantize_batch_q8_K_transposed(sc.attn_out.data(), q_dim, B, sc.q8_t.data(), nullptr); }
+            #pragma omp barrier
+        }
+        #pragma omp for schedule(static)
+        for (int row = 0; row < d_model; ++row) {
+            float out[B];
+            dot_row_dispatch_q8k_t<B>(lw.ao_ptr, lw.ao_dt, row, sc.q8_t.data(), nb_q, out);
+            for (int i = 0; i < B; ++i) x_tile[static_cast<size_t>(i) * d_model + row] += out[i];
+        }
+    }
+
+    // 4-6. FFN Block
+    if (lw.active == 1) {
+        const bool use_particle_mask = (
+            p_desc && p_desc->active && p_desc->u_proj && p_desc->v_proj &&
+            p_desc->rank > 0 && p_desc->n_clusters > 0 && p_desc->cluster_size > 0
+        );
+
+        if (lw.gate_ptr && lw.up_ptr) {
+            if constexpr (COOP) {
+                float inv_rms[B];
+                if (lw.fn_ptr) {
+                    for (int i = 0; i < B; ++i) {
+                        inv_rms[i] = calc_inv_rms_exact_f32(x_tile + static_cast<size_t>(i) * d_model, d_model, eps);
+                    }
+                }
+                #pragma omp for schedule(static)
+                for (int b = 0; b < nb_model; ++b) {
+                    for (int i = 0; i < B; ++i) {
+                        const float* src = x_tile + static_cast<size_t>(i) * d_model + b * QK_K;
+                        float* dst = sc.x_norm.data() + static_cast<size_t>(i) * d_model + b * QK_K;
+                        if (lw.fn_ptr) {
+                            const float rms = inv_rms[i];
+                            const float* w = lw.fn_ptr + b * QK_K;
+                            #pragma omp simd
+                            for (int k = 0; k < QK_K; ++k) dst[k] = (src[k] * rms) * w[k];
+                        } else {
+                            memcpy(dst, src, static_cast<size_t>(QK_K) * sizeof(float));
+                        }
+                    }
+                    quantize_q8k_block_slice<B>(sc.x_norm.data(), d_model, b, sc.q8_t.data(), nullptr);
+                }
+                if (use_particle_mask) {
+                    const int R = p_desc->rank;
+                    const int total_u = B * R;
+                    #pragma omp for schedule(static)
+                    for (int idx = 0; idx < total_u; ++idx) {
+                        const int i = idx / R;
+                        const int r = idx % R;
+                        const float* xi = sc.x_norm.data() + static_cast<size_t>(i) * d_model;
+                        sc.p_rank[idx] = dot_f32_avx2(p_desc->u_proj + static_cast<size_t>(r) * d_model, xi, d_model);
+                    }
+                    #pragma omp master
+                    { router_finish_from_rank(*p_desc, B, d_ffn, sc, stats_out); }
+                    #pragma omp barrier
+                }
+            } else {
+                #pragma omp master
+                {
+                    for (int i = 0; i < B; ++i) {
+                        const float* src = x_tile + static_cast<size_t>(i) * d_model;
+                        float* dst = sc.x_norm.data() + static_cast<size_t>(i) * d_model;
+                        if (lw.fn_ptr) rms_norm_f32(src, lw.fn_ptr, dst, d_model, eps);
+                        else memcpy(dst, src, static_cast<size_t>(d_model) * sizeof(float));
+                    }
+                    quantize_batch_q8_K_transposed(sc.x_norm.data(), d_model, B, sc.q8_t.data(), nullptr);
+                    if (use_particle_mask) {
+                        const int R = p_desc->rank;
+                        for (int i = 0; i < B; ++i) {
+                            const float* xi = sc.x_norm.data() + static_cast<size_t>(i) * d_model;
+                            float* ri = sc.p_rank.data() + static_cast<size_t>(i) * R;
+                            for (int r = 0; r < R; ++r) {
+                                ri[r] = dot_f32_avx2(p_desc->u_proj + static_cast<size_t>(r) * d_model, xi, d_model);
+                            }
+                        }
+                        router_finish_from_rank(*p_desc, B, d_ffn, sc, stats_out);
+                    }
+                }
+                #pragma omp barrier
+            }
+
+            if (use_particle_mask) {
+                #pragma omp for schedule(guided)
+                for (int row = 0; row < d_ffn; ++row) {
+                    if (!sc.row_active[row]) {
+                        for (int i = 0; i < B; ++i) sc.act_batch[static_cast<size_t>(i) * d_ffn + row] = 0.0f;
+                        continue;
+                    }
+                    float g[B];
+                    dot_row_dispatch_q8k_t<B>(lw.gate_ptr, lw.gate_dt, row, sc.q8_t.data(), nb_model, g);
+                    float g_max = -1e30f;
+                    for (int i = 0; i < B; ++i) {
+                        if (g[i] > g_max) g_max = g[i];
+                    }
+                    if (g_max < gate_threshold) {
+                        for (int i = 0; i < B; ++i) sc.act_batch[static_cast<size_t>(i) * d_ffn + row] = 0.0f;
+                        continue;
+                    }
+                    float u[B];
+                    dot_row_dispatch_q8k_t<B>(lw.up_ptr, lw.up_dt, row, sc.q8_t.data(), nb_model, u);
+                    for (int i = 0; i < B; ++i) {
+                        if (g[i] < gate_threshold) {
+                            sc.act_batch[static_cast<size_t>(i) * d_ffn + row] = 0.0f;
+                        } else {
+                            const float silu = g[i] / (1.0f + std::exp(-g[i]));
+                            sc.act_batch[static_cast<size_t>(i) * d_ffn + row] = silu * u[i];
+                        }
+                    }
+                }
+            } else {
+                #pragma omp for schedule(static)
+                for (int row = 0; row < d_ffn; ++row) {
+                    float g[B];
+                    dot_row_dispatch_q8k_t<B>(lw.gate_ptr, lw.gate_dt, row, sc.q8_t.data(), nb_model, g);
+                    for (int i = 0; i < B; ++i) sc.gate_buf[static_cast<size_t>(i) * d_ffn + row] = g[i];
+                }
+                #pragma omp for schedule(static)
+                for (int row = 0; row < d_ffn; ++row) {
+                    float g[B];
+                    float g_max = -1e30f;
+                    for (int i = 0; i < B; ++i) {
+                        float gv = sc.gate_buf[static_cast<size_t>(i) * d_ffn + row];
+                        g[i] = gv;
+                        if (gv > g_max) g_max = gv;
+                    }
+                    if (g_max < gate_threshold) {
+                        for (int i = 0; i < B; ++i) sc.act_batch[static_cast<size_t>(i) * d_ffn + row] = 0.0f;
+                        continue;
+                    }
+                    float u[B];
+                    dot_row_dispatch_q8k_t<B>(lw.up_ptr, lw.up_dt, row, sc.q8_t.data(), nb_model, u);
+                    for (int i = 0; i < B; ++i) {
+                        if (g[i] < gate_threshold) {
+                            sc.act_batch[static_cast<size_t>(i) * d_ffn + row] = 0.0f;
+                        } else {
+                            const float silu = g[i] / (1.0f + std::exp(-g[i]));
+                            sc.act_batch[static_cast<size_t>(i) * d_ffn + row] = silu * u[i];
+                        }
+                    }
+                }
+            }
+        }
+
+        if (lw.down_ptr) {
+            if (lw.down_dt == 102) {
+                const int num_c64 = d_ffn / 64;
+                #pragma omp master
+                {
+                    const uint8_t* active_c64 = nullptr;
+                    if (use_particle_mask) {
+                        quantize_batch_q8_K_transposed_c64(sc.act_batch.data(), d_ffn, B, sc.q8_t.data(), sc.cluster_active.data());
+                        active_c64 = sc.cluster_active.data();
+                    } else if (gate_threshold > -1e8f) {
+                        quantize_batch_q8_K_transposed_c64(sc.act_batch.data(), d_ffn, B, sc.q8_t.data(), nullptr, sc.cluster_active.data());
+                        active_c64 = sc.cluster_active.data();
+                    } else {
+                        quantize_batch_q8_K_transposed(sc.act_batch.data(), d_ffn, B, sc.q8_t.data(), nullptr);
+                    }
+                    int n_act = 0;
+                    if (active_c64) {
+                        for (int c = 0; c < num_c64 && n_act < 512; ++c) {
+                            if (active_c64[c]) sc.active_rows[n_act++] = c;
+                        }
+                    }
+                    sc.p_order[0] = active_c64 ? n_act : -1;
+                }
+                #pragma omp barrier
+                const int n_act = sc.p_order[0];
+                if (n_act >= 0) {
+                    #pragma omp for schedule(static)
+                    for (int row = 0; row < d_model; ++row) {
+                        float out[B];
+                        dot_row_q3_64_list_q8k_t<B>(static_cast<const block_q3_64*>(lw.down_ptr) + static_cast<size_t>(row) * num_c64, sc.q8_t.data(), sc.active_rows.data(), n_act, out);
+                        for (int i = 0; i < B; ++i) x_tile[static_cast<size_t>(i) * d_model + row] += out[i];
+                    }
+                } else {
+                    #pragma omp for schedule(static)
+                    for (int row = 0; row < d_model; ++row) {
+                        float out[B];
+                        dot_row_q3_64_q8k_t<B>(static_cast<const block_q3_64*>(lw.down_ptr) + static_cast<size_t>(row) * num_c64, sc.q8_t.data(), num_c64, out, nullptr);
+                        for (int i = 0; i < B; ++i) x_tile[static_cast<size_t>(i) * d_model + row] += out[i];
+                    }
+                }
+            } else {
+                uint8_t* active_mask = (use_particle_mask || gate_threshold > -1e8f) ? sc.blk_active.data() : nullptr;
+                if constexpr (COOP) {
+                    #pragma omp for schedule(static)
+                    for (int b = 0; b < nb_ffn; ++b) {
+                        quantize_q8k_block_slice<B>(sc.act_batch.data(), d_ffn, b, sc.q8_t.data(), active_mask);
+                    }
+                } else {
+                    #pragma omp master
+                    { quantize_batch_q8_K_transposed(sc.act_batch.data(), d_ffn, B, sc.q8_t.data(), active_mask); }
+                    #pragma omp barrier
+                }
+                #pragma omp for schedule(static)
+                for (int row = 0; row < d_model; ++row) {
+                    float out[B];
+                    dot_row_dispatch_q8k_t<B>(lw.down_ptr, lw.down_dt, row, sc.q8_t.data(), nb_ffn, out, active_mask);
+                    for (int i = 0; i < B; ++i) x_tile[static_cast<size_t>(i) * d_model + row] += out[i];
                 }
             }
         }
@@ -3653,6 +4841,112 @@ static void unified_forward_layers_impl(
     }
 }
 
+/**
+ * Persistent OpenMP Multi-Layer Causal Forward Pass (Change 3.2 Phase 2).
+ * Keeps a single #pragma omp parallel team alive across all active layers and batch tiles,
+ * completely eliminating per-op fork/join entry overhead and nested OMP regions.
+ * coop=false: Strategy A (serial norms/quant/RoPE/Router on master + explicit barrier).
+ * coop=true : Strategy B (cooperative parallel RMSNorm+Q8_K quant, RoPE+KV, Router u_proj).
+ */
+static void unified_forward_layers_persistent_impl(
+    const LayerDescC* layers,
+    const ParticleLayerDescC* p_layers,
+    int num_layers,
+    float* __restrict__ x_batch,
+    float* __restrict__ k_cache,
+    float* __restrict__ v_cache,
+    int batch_size,
+    int start_pos,
+    int max_ctx,
+    int d_model,
+    int num_heads,
+    int num_kv_heads,
+    int head_dim,
+    int d_ffn,
+    float eps,
+    float freq_base,
+    float gate_threshold,
+    uint64_t* stats_out,
+    bool coop
+) {
+    if (!layers || num_layers <= 0 || batch_size <= 0) return;
+
+    static UnifiedScratch sc;
+    const int q_dim = num_heads * head_dim;
+    const int kv_dim = num_kv_heads * head_dim;
+    const int half_dim = head_dim / 2;
+    const int max_tile = (batch_size < 8) ? batch_size : 8;
+    int max_rank = 128;
+    int max_clusters = 512;
+    if (p_layers) {
+        for (int l = 0; l < num_layers; ++l) {
+            if (p_layers[l].rank > max_rank) max_rank = p_layers[l].rank;
+            if (p_layers[l].n_clusters > max_clusters) max_clusters = p_layers[l].n_clusters;
+        }
+    }
+    sc.ensure(batch_size, max_tile, d_model, q_dim, kv_dim, d_ffn, half_dim, max_rank, max_clusters);
+
+    // Precompute RoPE sin/cos tables ONCE across all active layers
+    float inv_freq[256];
+    for (int d = 0; d < half_dim; ++d) {
+        inv_freq[d] = std::pow(freq_base, -2.0f * static_cast<float>(d) / static_cast<float>(head_dim));
+    }
+    for (int i = 0; i < batch_size; ++i) {
+        const float pos_f = static_cast<float>(start_pos + i);
+        float* ct = sc.cos_tab.data() + static_cast<size_t>(i) * half_dim;
+        float* st = sc.sin_tab.data() + static_cast<size_t>(i) * half_dim;
+        for (int d = 0; d < half_dim; ++d) {
+            const float ang = pos_f * inv_freq[d];
+            ct[d] = std::cos(ang);
+            st[d] = std::sin(ang);
+        }
+    }
+
+    const size_t kv_layer_stride = static_cast<size_t>(max_ctx) * kv_dim;
+    #pragma omp parallel
+    {
+        for (int l = 0; l < num_layers; ++l) {
+            const LayerDescC& lw = layers[l];
+            if (!lw.active) continue;
+            const ParticleLayerDescC* pd = p_layers ? &p_layers[l] : nullptr;
+            float* k_layer = k_cache + static_cast<size_t>(l) * kv_layer_stride;
+            float* v_layer = v_cache + static_cast<size_t>(l) * kv_layer_stride;
+
+            for (int b_start = 0; b_start < batch_size; b_start += 8) {
+                const int cur_b = (b_start + 8 < batch_size) ? 8 : (batch_size - b_start);
+                float* x_tile = x_batch + static_cast<size_t>(b_start) * d_model;
+                const float* cos_tile = sc.cos_tab.data() + static_cast<size_t>(b_start) * half_dim;
+                const float* sin_tile = sc.sin_tab.data() + static_cast<size_t>(b_start) * half_dim;
+                const int tile_pos = start_pos + b_start;
+
+                if (coop) {
+                    switch (cur_b) {
+                        case 1: unified_run_layer_persistent_tile<1, true>(lw, x_tile, k_layer, v_layer, cos_tile, sin_tile, tile_pos, max_ctx, d_model, num_heads, num_kv_heads, head_dim, d_ffn, eps, gate_threshold, sc, pd, stats_out); break;
+                        case 2: unified_run_layer_persistent_tile<2, true>(lw, x_tile, k_layer, v_layer, cos_tile, sin_tile, tile_pos, max_ctx, d_model, num_heads, num_kv_heads, head_dim, d_ffn, eps, gate_threshold, sc, pd, stats_out); break;
+                        case 3: unified_run_layer_persistent_tile<3, true>(lw, x_tile, k_layer, v_layer, cos_tile, sin_tile, tile_pos, max_ctx, d_model, num_heads, num_kv_heads, head_dim, d_ffn, eps, gate_threshold, sc, pd, stats_out); break;
+                        case 4: unified_run_layer_persistent_tile<4, true>(lw, x_tile, k_layer, v_layer, cos_tile, sin_tile, tile_pos, max_ctx, d_model, num_heads, num_kv_heads, head_dim, d_ffn, eps, gate_threshold, sc, pd, stats_out); break;
+                        case 5: unified_run_layer_persistent_tile<5, true>(lw, x_tile, k_layer, v_layer, cos_tile, sin_tile, tile_pos, max_ctx, d_model, num_heads, num_kv_heads, head_dim, d_ffn, eps, gate_threshold, sc, pd, stats_out); break;
+                        case 6: unified_run_layer_persistent_tile<6, true>(lw, x_tile, k_layer, v_layer, cos_tile, sin_tile, tile_pos, max_ctx, d_model, num_heads, num_kv_heads, head_dim, d_ffn, eps, gate_threshold, sc, pd, stats_out); break;
+                        case 7: unified_run_layer_persistent_tile<7, true>(lw, x_tile, k_layer, v_layer, cos_tile, sin_tile, tile_pos, max_ctx, d_model, num_heads, num_kv_heads, head_dim, d_ffn, eps, gate_threshold, sc, pd, stats_out); break;
+                        case 8: unified_run_layer_persistent_tile<8, true>(lw, x_tile, k_layer, v_layer, cos_tile, sin_tile, tile_pos, max_ctx, d_model, num_heads, num_kv_heads, head_dim, d_ffn, eps, gate_threshold, sc, pd, stats_out); break;
+                    }
+                } else {
+                    switch (cur_b) {
+                        case 1: unified_run_layer_persistent_tile<1, false>(lw, x_tile, k_layer, v_layer, cos_tile, sin_tile, tile_pos, max_ctx, d_model, num_heads, num_kv_heads, head_dim, d_ffn, eps, gate_threshold, sc, pd, stats_out); break;
+                        case 2: unified_run_layer_persistent_tile<2, false>(lw, x_tile, k_layer, v_layer, cos_tile, sin_tile, tile_pos, max_ctx, d_model, num_heads, num_kv_heads, head_dim, d_ffn, eps, gate_threshold, sc, pd, stats_out); break;
+                        case 3: unified_run_layer_persistent_tile<3, false>(lw, x_tile, k_layer, v_layer, cos_tile, sin_tile, tile_pos, max_ctx, d_model, num_heads, num_kv_heads, head_dim, d_ffn, eps, gate_threshold, sc, pd, stats_out); break;
+                        case 4: unified_run_layer_persistent_tile<4, false>(lw, x_tile, k_layer, v_layer, cos_tile, sin_tile, tile_pos, max_ctx, d_model, num_heads, num_kv_heads, head_dim, d_ffn, eps, gate_threshold, sc, pd, stats_out); break;
+                        case 5: unified_run_layer_persistent_tile<5, false>(lw, x_tile, k_layer, v_layer, cos_tile, sin_tile, tile_pos, max_ctx, d_model, num_heads, num_kv_heads, head_dim, d_ffn, eps, gate_threshold, sc, pd, stats_out); break;
+                        case 6: unified_run_layer_persistent_tile<6, false>(lw, x_tile, k_layer, v_layer, cos_tile, sin_tile, tile_pos, max_ctx, d_model, num_heads, num_kv_heads, head_dim, d_ffn, eps, gate_threshold, sc, pd, stats_out); break;
+                        case 7: unified_run_layer_persistent_tile<7, false>(lw, x_tile, k_layer, v_layer, cos_tile, sin_tile, tile_pos, max_ctx, d_model, num_heads, num_kv_heads, head_dim, d_ffn, eps, gate_threshold, sc, pd, stats_out); break;
+                        case 8: unified_run_layer_persistent_tile<8, false>(lw, x_tile, k_layer, v_layer, cos_tile, sin_tile, tile_pos, max_ctx, d_model, num_heads, num_kv_heads, head_dim, d_ffn, eps, gate_threshold, sc, pd, stats_out); break;
+                    }
+                }
+            }
+        }
+    }
+}
+
 EXPORT_API void unified_forward_layers_avx2(
     const LayerDescC* layers,
     int num_layers,
@@ -3671,6 +4965,14 @@ EXPORT_API void unified_forward_layers_avx2(
     float freq_base,
     float gate_threshold
 ) {
+    if (g_persistent_omp == 1 || g_persistent_omp == 2) {
+        unified_forward_layers_persistent_impl(
+            layers, nullptr, num_layers, x_batch, k_cache, v_cache, batch_size, start_pos, max_ctx,
+            d_model, num_heads, num_kv_heads, head_dim, d_ffn, eps, freq_base, gate_threshold, nullptr,
+            (g_persistent_omp == 2)
+        );
+        return;
+    }
     unified_forward_layers_impl(
         layers, nullptr, num_layers, x_batch, k_cache, v_cache, batch_size, start_pos, max_ctx,
         d_model, num_heads, num_kv_heads, head_dim, d_ffn, eps, freq_base, gate_threshold, nullptr
@@ -3697,10 +4999,1139 @@ EXPORT_API void unified_forward_layers_particle_avx2(
     float gate_threshold,
     uint64_t* stats_out
 ) {
+    if (g_persistent_omp == 1 || g_persistent_omp == 2) {
+        unified_forward_layers_persistent_impl(
+            layers, p_layers, num_layers, x_batch, k_cache, v_cache, batch_size, start_pos, max_ctx,
+            d_model, num_heads, num_kv_heads, head_dim, d_ffn, eps, freq_base, gate_threshold, stats_out,
+            (g_persistent_omp == 2)
+        );
+        return;
+    }
     unified_forward_layers_impl(
         layers, p_layers, num_layers, x_batch, k_cache, v_cache, batch_size, start_pos, max_ctx,
         d_model, num_heads, num_kv_heads, head_dim, d_ffn, eps, freq_base, gate_threshold, stats_out
     );
+}
+
+struct Part1KernelProfileC {
+    double attn_rmsnorm_ms;
+    double qkv_quant_ms;
+    double qkv_wall_ms;
+    double qkv_compute_avg_ms;
+    double qkv_imbalance_ms;
+    double qkv_omp_sync_ms;
+    double rope_kv_ms;
+    double flash_attn_wall_ms;
+    double flash_attn_compute_avg_ms;
+    double flash_attn_imbalance_ms;
+    double flash_attn_omp_sync_ms;
+    double attn_out_quant_ms;
+    double attn_out_wall_ms;
+    double attn_out_compute_avg_ms;
+    double attn_out_imbalance_ms;
+    double attn_out_omp_sync_ms;
+    double ffn_rmsnorm_ms;
+    double ffn_quant_ms;
+    double router_total_ms;
+    double router_u_wall_ms;
+    double router_u_compute_avg_ms;
+    double router_u_imbalance_ms;
+    double router_u_omp_sync_ms;
+    double gate_up_wall_ms;
+    double gate_up_compute_avg_ms;
+    double gate_up_imbalance_ms;
+    double gate_up_omp_sync_ms;
+    double down_quant_ms;
+    double down_wall_ms;
+    double down_compute_avg_ms;
+    double down_imbalance_ms;
+    double down_omp_sync_ms;
+    double total_wall_ms;
+};
+
+static inline void _accum_omp_timing(
+    const double* th_ms,
+    int n_th,
+    double wall_ms,
+    double& out_wall,
+    double& out_avg,
+    double& out_imb,
+    double& out_sync
+) {
+    if (n_th < 1) n_th = 1;
+    if (n_th > 64) n_th = 64;
+    double sum_t = 0.0;
+    double max_t = 0.0;
+    for (int t = 0; t < n_th; ++t) {
+        sum_t += th_ms[t];
+        if (th_ms[t] > max_t) max_t = th_ms[t];
+    }
+    const double avg_t = sum_t / static_cast<double>(n_th);
+    const double imb_t = (max_t > avg_t) ? (max_t - avg_t) : 0.0;
+    const double sync_t = (wall_ms > max_t) ? (wall_ms - max_t) : 0.0;
+    out_wall += wall_ms;
+    out_avg += avg_t;
+    out_imb += imb_t;
+    out_sync += sync_t;
+}
+
+static inline void unified_run_layer_profiled_b1(
+    const LayerDescC& lw,
+    float* __restrict__ x_tile,
+    float* __restrict__ k_layer,
+    float* __restrict__ v_layer,
+    const float* __restrict__ cos_tile,
+    const float* __restrict__ sin_tile,
+    int tile_start_pos,
+    int max_ctx,
+    int d_model,
+    int n_heads,
+    int n_kv_heads,
+    int head_dim,
+    int d_ffn,
+    float eps,
+    float gate_threshold,
+    UnifiedScratch& sc,
+    const ParticleLayerDescC* p_desc,
+    uint64_t* stats_out,
+    Part1KernelProfileC& prof
+) {
+    using clk = std::chrono::steady_clock;
+    auto ms_since = [](const clk::time_point& a, const clk::time_point& b) -> double {
+        return std::chrono::duration<double, std::milli>(b - a).count();
+    };
+
+    const int q_dim = n_heads * head_dim;
+    const int kv_dim = n_kv_heads * head_dim;
+    const int half_dim = head_dim / 2;
+    const int nb_model = d_model / QK_K;
+    const int nb_q = q_dim / QK_K;
+    const int nb_ffn = d_ffn / QK_K;
+
+    // 1a. Attention RMSNorm
+    {
+        const auto t0 = clk::now();
+        float* dst = sc.x_norm.data();
+        if (lw.an_ptr) {
+            rms_norm_f32(x_tile, lw.an_ptr, dst, d_model, eps);
+        } else {
+            memcpy(dst, x_tile, static_cast<size_t>(d_model) * sizeof(float));
+        }
+        prof.attn_rmsnorm_ms += ms_since(t0, clk::now());
+    }
+
+    // 1b. QKV Quantize + GEMV
+    if (lw.q_ptr && lw.k_ptr && lw.v_ptr) {
+        const auto tq0 = clk::now();
+        quantize_batch_q8_K_transposed(sc.x_norm.data(), d_model, 1, sc.q8_t.data(), nullptr);
+        prof.qkv_quant_ms += ms_since(tq0, clk::now());
+
+        const int total_qkv = q_dim + kv_dim + kv_dim;
+        double th_ms[64] = {0.0};
+        int n_th = 1;
+        const auto tw0 = clk::now();
+        if (g_qkv_mode == 1) {
+            #pragma omp parallel
+            {
+                const int tid = omp_get_thread_num();
+                #pragma omp single nowait
+                { n_th = omp_get_num_threads(); }
+                const auto tt0 = clk::now();
+                #pragma omp for schedule(dynamic, 64) nowait
+                for (int idx = 0; idx < total_qkv; ++idx) {
+                    float out[1];
+                    if (idx < kv_dim) {
+                        dot_row_dispatch_q8k_t<1>(lw.v_ptr, lw.v_dt, idx, sc.q8_t.data(), nb_model, out);
+                        const float bias = lw.vb_ptr ? lw.vb_ptr[idx] : 0.0f;
+                        sc.v_batch[idx] = out[0] + bias;
+                    } else if (idx < kv_dim + kv_dim) {
+                        const int kr = idx - kv_dim;
+                        dot_row_dispatch_q8k_t<1>(lw.k_ptr, lw.k_dt, kr, sc.q8_t.data(), nb_model, out);
+                        const float bias = lw.kb_ptr ? lw.kb_ptr[kr] : 0.0f;
+                        sc.k_batch[kr] = out[0] + bias;
+                    } else {
+                        const int qr = idx - kv_dim - kv_dim;
+                        dot_row_dispatch_q8k_t<1>(lw.q_ptr, lw.q_dt, qr, sc.q8_t.data(), nb_model, out);
+                        const float bias = lw.qb_ptr ? lw.qb_ptr[qr] : 0.0f;
+                        sc.q_batch[qr] = out[0] + bias;
+                    }
+                }
+                const double dt = ms_since(tt0, clk::now());
+                if (tid >= 0 && tid < 64) th_ms[tid] = dt;
+            }
+        } else {
+            #pragma omp parallel
+            {
+                const int tid = omp_get_thread_num();
+                #pragma omp single nowait
+                { n_th = omp_get_num_threads(); }
+                const auto tt0 = clk::now();
+                #pragma omp for schedule(static) nowait
+                for (int row = 0; row < total_qkv; ++row) {
+                    float out[1];
+                    if (row < q_dim) {
+                        dot_row_dispatch_q8k_t<1>(lw.q_ptr, lw.q_dt, row, sc.q8_t.data(), nb_model, out);
+                        const float bias = lw.qb_ptr ? lw.qb_ptr[row] : 0.0f;
+                        sc.q_batch[row] = out[0] + bias;
+                    } else if (row < q_dim + kv_dim) {
+                        const int kr = row - q_dim;
+                        dot_row_dispatch_q8k_t<1>(lw.k_ptr, lw.k_dt, kr, sc.q8_t.data(), nb_model, out);
+                        const float bias = lw.kb_ptr ? lw.kb_ptr[kr] : 0.0f;
+                        sc.k_batch[kr] = out[0] + bias;
+                    } else {
+                        const int vr = row - q_dim - kv_dim;
+                        dot_row_dispatch_q8k_t<1>(lw.v_ptr, lw.v_dt, vr, sc.q8_t.data(), nb_model, out);
+                        const float bias = lw.vb_ptr ? lw.vb_ptr[vr] : 0.0f;
+                        sc.v_batch[vr] = out[0] + bias;
+                    }
+                }
+                const double dt = ms_since(tt0, clk::now());
+                if (tid >= 0 && tid < 64) th_ms[tid] = dt;
+            }
+        }
+        const double wall = ms_since(tw0, clk::now());
+        _accum_omp_timing(th_ms, n_th, wall, prof.qkv_wall_ms, prof.qkv_compute_avg_ms, prof.qkv_imbalance_ms, prof.qkv_omp_sync_ms);
+    }
+
+    // 2a. RoPE + KV Cache Update
+    {
+        const auto t0 = clk::now();
+        const float* ct = cos_tile;
+        const float* st = sin_tile;
+        float* q_tok = sc.q_batch.data();
+        float* k_tok = sc.k_batch.data();
+        float* v_tok = sc.v_batch.data();
+        for (int h = 0; h < n_heads; ++h) {
+            float* qh = q_tok + h * head_dim;
+            for (int d = 0; d < half_dim; ++d) {
+                const float x0 = qh[d], x1 = qh[d + half_dim];
+                qh[d] = x0 * ct[d] - x1 * st[d];
+                qh[d + half_dim] = x0 * st[d] + x1 * ct[d];
+            }
+        }
+        for (int h = 0; h < n_kv_heads; ++h) {
+            float* kh = k_tok + h * head_dim;
+            for (int d = 0; d < half_dim; ++d) {
+                const float x0 = kh[d], x1 = kh[d + half_dim];
+                kh[d] = x0 * ct[d] - x1 * st[d];
+                kh[d + half_dim] = x0 * st[d] + x1 * ct[d];
+            }
+        }
+        if (tile_start_pos < max_ctx) {
+            memcpy(k_layer + static_cast<size_t>(tile_start_pos) * kv_dim, k_tok, static_cast<size_t>(kv_dim) * sizeof(float));
+            memcpy(v_layer + static_cast<size_t>(tile_start_pos) * kv_dim, v_tok, static_cast<size_t>(kv_dim) * sizeof(float));
+        }
+        prof.rope_kv_ms += ms_since(t0, clk::now());
+    }
+
+    // 2b. GQA FlashAttention
+    {
+        const int kv_group_size = (n_kv_heads > 0) ? (n_heads / n_kv_heads) : 1;
+        const float attn_scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+        constexpr int TILE_SIZE = 64;
+        const int seq_len = (tile_start_pos + 1 < max_ctx) ? (tile_start_pos + 1) : max_ctx;
+        double th_ms[64] = {0.0};
+        int n_th = 1;
+        const auto tw0 = clk::now();
+        #pragma omp parallel
+        {
+            const int tid = omp_get_thread_num();
+            #pragma omp single nowait
+            { n_th = omp_get_num_threads(); }
+            const auto tt0 = clk::now();
+            #pragma omp for schedule(static) nowait
+            for (int h = 0; h < n_heads; ++h) {
+                if (seq_len <= 0) continue;
+                const int kv_h = h / kv_group_size;
+                const float* q_h = sc.q_batch.data() + h * head_dim;
+                float* out_h = sc.attn_out.data() + h * head_dim;
+                float m_prev = -1e30f;
+                float l_prev = 0.0f;
+                for (int d = 0; d < head_dim; ++d) out_h[d] = 0.0f;
+                float tile_scores[TILE_SIZE];
+                for (int tile_start = 0; tile_start < seq_len; tile_start += TILE_SIZE) {
+                    const int tile_end = (tile_start + TILE_SIZE < seq_len) ? (tile_start + TILE_SIZE) : seq_len;
+                    const int cur_tile_len = tile_end - tile_start;
+                    float m_tile = -1e30f;
+                    for (int t = 0; t < cur_tile_len; ++t) {
+                        const int p = tile_start + t;
+                        const float* k_hp = k_layer + (static_cast<size_t>(p) * n_kv_heads + kv_h) * head_dim;
+                        float dot = 0.0f;
+                        #pragma omp simd reduction(+:dot)
+                        for (int d = 0; d < head_dim; ++d) dot += q_h[d] * k_hp[d];
+                        const float s = dot * attn_scale;
+                        tile_scores[t] = s;
+                        if (s > m_tile) m_tile = s;
+                    }
+                    const float m_new = (m_prev > m_tile) ? m_prev : m_tile;
+                    const float alpha = (m_prev > -1e20f) ? std::exp(m_prev - m_new) : 0.0f;
+                    l_prev *= alpha;
+                    for (int d = 0; d < head_dim; ++d) out_h[d] *= alpha;
+                    for (int t = 0; t < cur_tile_len; ++t) {
+                        const int p = tile_start + t;
+                        const float exp_val = std::exp(tile_scores[t] - m_new);
+                        l_prev += exp_val;
+                        const float* v_hp = v_layer + (static_cast<size_t>(p) * n_kv_heads + kv_h) * head_dim;
+                        #pragma omp simd
+                        for (int d = 0; d < head_dim; ++d) out_h[d] += exp_val * v_hp[d];
+                    }
+                    m_prev = m_new;
+                }
+                if (l_prev > 0.0f) {
+                    const float inv_l = 1.0f / l_prev;
+                    for (int d = 0; d < head_dim; ++d) out_h[d] *= inv_l;
+                }
+            }
+            const double dt = ms_since(tt0, clk::now());
+            if (tid >= 0 && tid < 64) th_ms[tid] = dt;
+        }
+        const double wall = ms_since(tw0, clk::now());
+        _accum_omp_timing(th_ms, n_th, wall, prof.flash_attn_wall_ms, prof.flash_attn_compute_avg_ms, prof.flash_attn_imbalance_ms, prof.flash_attn_omp_sync_ms);
+    }
+
+    // 3. Attention Output Projection + Residual
+    if (lw.ao_ptr) {
+        const auto tq0 = clk::now();
+        quantize_batch_q8_K_transposed(sc.attn_out.data(), q_dim, 1, sc.q8_t.data(), nullptr);
+        prof.attn_out_quant_ms += ms_since(tq0, clk::now());
+
+        double th_ms[64] = {0.0};
+        int n_th = 1;
+        const auto tw0 = clk::now();
+        #pragma omp parallel
+        {
+            const int tid = omp_get_thread_num();
+            #pragma omp single nowait
+            { n_th = omp_get_num_threads(); }
+            const auto tt0 = clk::now();
+            #pragma omp for schedule(static) nowait
+            for (int row = 0; row < d_model; ++row) {
+                float out[1];
+                dot_row_dispatch_q8k_t<1>(lw.ao_ptr, lw.ao_dt, row, sc.q8_t.data(), nb_q, out);
+                x_tile[row] += out[0];
+            }
+            const double dt = ms_since(tt0, clk::now());
+            if (tid >= 0 && tid < 64) th_ms[tid] = dt;
+        }
+        const double wall = ms_since(tw0, clk::now());
+        _accum_omp_timing(th_ms, n_th, wall, prof.attn_out_wall_ms, prof.attn_out_compute_avg_ms, prof.attn_out_imbalance_ms, prof.attn_out_omp_sync_ms);
+    }
+
+    // 4-6. FFN
+    if (lw.active == 1) {
+        {
+            const auto t0 = clk::now();
+            float* dst = sc.x_norm.data();
+            if (lw.fn_ptr) {
+                rms_norm_f32(x_tile, lw.fn_ptr, dst, d_model, eps);
+            } else {
+                memcpy(dst, x_tile, static_cast<size_t>(d_model) * sizeof(float));
+            }
+            prof.ffn_rmsnorm_ms += ms_since(t0, clk::now());
+        }
+
+        const bool use_particle_mask = (
+            p_desc && p_desc->active && p_desc->u_proj && p_desc->v_proj &&
+            p_desc->rank > 0 && p_desc->n_clusters > 0 && p_desc->cluster_size > 0
+        );
+
+        if (lw.gate_ptr && lw.up_ptr) {
+            const auto tq0 = clk::now();
+            quantize_batch_q8_K_transposed(sc.x_norm.data(), d_model, 1, sc.q8_t.data(), nullptr);
+            prof.ffn_quant_ms += ms_since(tq0, clk::now());
+
+            if (use_particle_mask) {
+                const auto tr0 = clk::now();
+                const int R = p_desc->rank;
+                const int C = p_desc->n_clusters;
+                const int CS = p_desc->cluster_size;
+                if (static_cast<int>(sc.p_rank.size()) < R) sc.p_rank.resize(R);
+                if (static_cast<int>(sc.p_scores.size()) < C) sc.p_scores.resize(C);
+                if (static_cast<int>(sc.p_order.size()) < C) sc.p_order.resize(C);
+
+                {
+                    double th_ms[64] = {0.0};
+                    int n_th = 1;
+                    const auto tu0 = clk::now();
+                    #pragma omp parallel if (R >= 32)
+                    {
+                        const int tid = omp_get_thread_num();
+                        #pragma omp single nowait
+                        { n_th = omp_get_num_threads(); }
+                        const auto tt0 = clk::now();
+                        #pragma omp for schedule(static) nowait
+                        for (int r = 0; r < R; ++r) {
+                            sc.p_rank[r] = dot_f32_avx2(p_desc->u_proj + static_cast<size_t>(r) * d_model, sc.x_norm.data(), d_model);
+                        }
+                        const double dt = ms_since(tt0, clk::now());
+                        if (tid >= 0 && tid < 64) th_ms[tid] = dt;
+                    }
+                    const double wall = ms_since(tu0, clk::now());
+                    _accum_omp_timing(th_ms, n_th, wall, prof.router_u_wall_ms, prof.router_u_compute_avg_ms, prof.router_u_imbalance_ms, prof.router_u_omp_sync_ms);
+                }
+
+                float total_score = 0.0f;
+                for (int c = 0; c < C; ++c) {
+                    const float* vc = p_desc->v_proj + static_cast<size_t>(c) * R;
+                    float s = p_desc->v_bias ? p_desc->v_bias[c] : 0.0f;
+                    for (int r = 0; r < R; ++r) s += vc[r] * sc.p_rank[r];
+                    const float best = (s > 0.0f) ? s : 0.0f;
+                    sc.p_scores[c] = best;
+                    sc.p_order[c] = c;
+                    total_score += best;
+                }
+                int k_min = static_cast<int>(std::ceil(p_desc->min_keep_frac * static_cast<float>(C)));
+                int k_max = static_cast<int>(std::ceil(p_desc->max_keep_frac * static_cast<float>(C)));
+                if (k_min < 1) k_min = 1;
+                if (k_max > C) k_max = C;
+                if (k_max < k_min) k_max = k_min;
+                std::partial_sort(sc.p_order.begin(), sc.p_order.begin() + k_max, sc.p_order.begin() + C,
+                                  [&](int a, int b) { return sc.p_scores[a] > sc.p_scores[b]; });
+                memset(sc.row_active.data(), 0, static_cast<size_t>(d_ffn));
+                if (static_cast<int>(sc.cluster_active.size()) < C) sc.cluster_active.resize(C);
+                memset(sc.cluster_active.data(), 0, static_cast<size_t>(C));
+                const float target = p_desc->energy_keep * total_score;
+                float cum = 0.0f;
+                int kept_clusters = 0;
+                for (int idx = 0; idx < k_max; ++idx) {
+                    const int c = sc.p_order[idx];
+                    const int row_start = c * CS;
+                    const int row_end = (row_start + CS < d_ffn) ? (row_start + CS) : d_ffn;
+                    if (p_desc->perm) {
+                        for (int r = row_start; r < row_end; ++r) {
+                            const int mapped = p_desc->perm[r];
+                            if (mapped >= 0 && mapped < d_ffn) {
+                                sc.row_active[mapped] = 1;
+                                sc.cluster_active[mapped / 64] = 1;
+                            }
+                        }
+                    } else {
+                        sc.cluster_active[c] = 1;
+                        for (int r = row_start; r < row_end; ++r) sc.row_active[r] = 1;
+                    }
+                    cum += sc.p_scores[c];
+                    kept_clusters++;
+                    if (kept_clusters >= k_min && total_score > 1e-6f && cum >= target) break;
+                }
+                const int kept_rows = kept_clusters * CS;
+                if (stats_out) {
+                    stats_out[0] += static_cast<uint64_t>(kept_rows);
+                    stats_out[1] += static_cast<uint64_t>(d_ffn);
+                }
+                prof.router_total_ms += ms_since(tr0, clk::now());
+
+                double th_ms[64] = {0.0};
+                int n_th = 1;
+                const auto tw0 = clk::now();
+                if (g_compact_gate_up) {
+                    memset(sc.act_batch.data(), 0, static_cast<size_t>(d_ffn) * sizeof(float));
+                    int n_act_rows = 0;
+                    for (int row = 0; row < d_ffn; ++row) {
+                        if (sc.row_active[row]) sc.active_rows[n_act_rows++] = row;
+                    }
+                    if (n_act_rows > 0) {
+                        #pragma omp parallel
+                        {
+                            const int tid = omp_get_thread_num();
+                            #pragma omp single nowait
+                            { n_th = omp_get_num_threads(); }
+                            const auto tt0 = clk::now();
+                            #pragma omp for schedule(static) nowait
+                            for (int idx = 0; idx < n_act_rows; ++idx) {
+                                const int row = sc.active_rows[idx];
+                                float g[1];
+                                dot_row_dispatch_q8k_t<1>(lw.gate_ptr, lw.gate_dt, row, sc.q8_t.data(), nb_model, g);
+                                if (g[0] < gate_threshold) continue;
+                                float u[1];
+                                dot_row_dispatch_q8k_t<1>(lw.up_ptr, lw.up_dt, row, sc.q8_t.data(), nb_model, u);
+                                const float silu = g[0] / (1.0f + std::exp(-g[0]));
+                                sc.act_batch[row] = silu * u[0];
+                            }
+                            const double dt = ms_since(tt0, clk::now());
+                            if (tid >= 0 && tid < 64) th_ms[tid] = dt;
+                        }
+                    }
+                } else {
+                    #pragma omp parallel
+                    {
+                        const int tid = omp_get_thread_num();
+                        #pragma omp single nowait
+                        { n_th = omp_get_num_threads(); }
+                        const auto tt0 = clk::now();
+                        #pragma omp for schedule(guided) nowait
+                        for (int row = 0; row < d_ffn; ++row) {
+                            if (!sc.row_active[row]) {
+                                sc.act_batch[row] = 0.0f;
+                                continue;
+                            }
+                            float g[1];
+                            dot_row_dispatch_q8k_t<1>(lw.gate_ptr, lw.gate_dt, row, sc.q8_t.data(), nb_model, g);
+                            if (g[0] < gate_threshold) {
+                                sc.act_batch[row] = 0.0f;
+                                continue;
+                            }
+                            float u[1];
+                            dot_row_dispatch_q8k_t<1>(lw.up_ptr, lw.up_dt, row, sc.q8_t.data(), nb_model, u);
+                            const float silu = g[0] / (1.0f + std::exp(-g[0]));
+                            sc.act_batch[row] = silu * u[0];
+                        }
+                        const double dt = ms_since(tt0, clk::now());
+                        if (tid >= 0 && tid < 64) th_ms[tid] = dt;
+                    }
+                }
+                const double wall = ms_since(tw0, clk::now());
+                _accum_omp_timing(th_ms, n_th, wall, prof.gate_up_wall_ms, prof.gate_up_compute_avg_ms, prof.gate_up_imbalance_ms, prof.gate_up_omp_sync_ms);
+            }
+        }
+
+        if (lw.down_ptr && lw.down_dt != 102) {
+            uint8_t* active_mask = (use_particle_mask || gate_threshold > -1e8f) ? sc.blk_active.data() : nullptr;
+            const auto tq0 = clk::now();
+            quantize_batch_q8_K_transposed(sc.act_batch.data(), d_ffn, 1, sc.q8_t.data(), active_mask);
+            prof.down_quant_ms += ms_since(tq0, clk::now());
+
+            double th_ms[64] = {0.0};
+            int n_th = 1;
+            const auto tw0 = clk::now();
+            #pragma omp parallel
+            {
+                const int tid = omp_get_thread_num();
+                #pragma omp single nowait
+                { n_th = omp_get_num_threads(); }
+                const auto tt0 = clk::now();
+                #pragma omp for schedule(static) nowait
+                for (int row = 0; row < d_model; ++row) {
+                    float out[1];
+                    dot_row_dispatch_q8k_t<1>(lw.down_ptr, lw.down_dt, row, sc.q8_t.data(), nb_ffn, out, active_mask);
+                    x_tile[row] += out[0];
+                }
+                const double dt = ms_since(tt0, clk::now());
+                if (tid >= 0 && tid < 64) th_ms[tid] = dt;
+            }
+            const double wall = ms_since(tw0, clk::now());
+            _accum_omp_timing(th_ms, n_th, wall, prof.down_wall_ms, prof.down_compute_avg_ms, prof.down_imbalance_ms, prof.down_omp_sync_ms);
+        }
+    }
+}
+
+} // extern "C"
+
+template <bool COOP>
+static inline void unified_run_layer_persistent_profile_b1(
+    const LayerDescC& lw,
+    float* __restrict__ x_tile,
+    float* __restrict__ k_layer,
+    float* __restrict__ v_layer,
+    const float* __restrict__ cos_tile,
+    const float* __restrict__ sin_tile,
+    int tile_start_pos,
+    int max_ctx,
+    int d_model,
+    int n_heads,
+    int n_kv_heads,
+    int head_dim,
+    int d_ffn,
+    float eps,
+    float gate_threshold,
+    UnifiedScratch& sc,
+    const ParticleLayerDescC* p_desc,
+    uint64_t* stats_out,
+    Part1KernelProfileC& prof,
+    double* th_ms,
+    int& n_th,
+    std::chrono::steady_clock::time_point& tw0
+) {
+    using clk = std::chrono::steady_clock;
+    auto ms_since = [](const clk::time_point& a, const clk::time_point& b) -> double {
+        return std::chrono::duration<double, std::milli>(b - a).count();
+    };
+    const int tid = omp_get_thread_num();
+    const int q_dim = n_heads * head_dim;
+    const int kv_dim = n_kv_heads * head_dim;
+    const int half_dim = head_dim / 2;
+    const int nb_model = d_model / QK_K;
+    const int nb_q = q_dim / QK_K;
+    const int nb_ffn = d_ffn / QK_K;
+
+    // 1. Attention RMSNorm + QKV Q8_K quant + QKV GEMV
+    if (lw.q_ptr && lw.k_ptr && lw.v_ptr) {
+        if constexpr (COOP) {
+            #pragma omp master
+            { tw0 = clk::now(); }
+            float inv_rms = lw.an_ptr ? calc_inv_rms_exact_f32(x_tile, d_model, eps) : 1.0f;
+            const auto tt0 = clk::now();
+            #pragma omp for schedule(static) nowait
+            for (int b = 0; b < nb_model; ++b) {
+                const float* src = x_tile + b * QK_K;
+                float* dst = sc.x_norm.data() + b * QK_K;
+                if (lw.an_ptr) {
+                    const float* w = lw.an_ptr + b * QK_K;
+                    #pragma omp simd
+                    for (int k = 0; k < QK_K; ++k) dst[k] = (src[k] * inv_rms) * w[k];
+                } else {
+                    memcpy(dst, src, static_cast<size_t>(QK_K) * sizeof(float));
+                }
+                quantize_q8k_block_slice<1>(sc.x_norm.data(), d_model, b, sc.q8_t.data(), nullptr);
+            }
+            const double dt = ms_since(tt0, clk::now());
+            if (tid >= 0 && tid < 64) th_ms[tid] = dt;
+            #pragma omp barrier
+            #pragma omp master
+            {
+                const double wall = ms_since(tw0, clk::now());
+                prof.qkv_quant_ms += wall;
+                double d_imb = 0.0, d_avg = 0.0, d_sync = 0.0, d_w = 0.0;
+                _accum_omp_timing(th_ms, n_th, wall, d_w, d_avg, d_imb, d_sync);
+                prof.qkv_omp_sync_ms += d_sync;
+            }
+        } else {
+            #pragma omp master
+            {
+                const auto t0 = clk::now();
+                if (lw.an_ptr) rms_norm_f32(x_tile, lw.an_ptr, sc.x_norm.data(), d_model, eps);
+                else memcpy(sc.x_norm.data(), x_tile, static_cast<size_t>(d_model) * sizeof(float));
+                const auto t1 = clk::now();
+                prof.attn_rmsnorm_ms += ms_since(t0, t1);
+                quantize_batch_q8_K_transposed(sc.x_norm.data(), d_model, 1, sc.q8_t.data(), nullptr);
+                const auto t2 = clk::now();
+                prof.qkv_quant_ms += ms_since(t1, t2);
+                tw0 = t2;
+            }
+            #pragma omp barrier
+            #pragma omp master
+            {
+                prof.qkv_omp_sync_ms += ms_since(tw0, clk::now());
+            }
+        }
+
+        const int total_qkv = q_dim + kv_dim + kv_dim;
+        #pragma omp master
+        { tw0 = clk::now(); }
+        #pragma omp barrier
+        {
+            const auto tt0 = clk::now();
+            #pragma omp for schedule(static) nowait
+            for (int row = 0; row < total_qkv; ++row) {
+                float out[1];
+                if (row < q_dim) {
+                    dot_row_dispatch_q8k_t<1>(lw.q_ptr, lw.q_dt, row, sc.q8_t.data(), nb_model, out);
+                    sc.q_batch[row] = out[0] + (lw.qb_ptr ? lw.qb_ptr[row] : 0.0f);
+                } else if (row < q_dim + kv_dim) {
+                    const int kr = row - q_dim;
+                    dot_row_dispatch_q8k_t<1>(lw.k_ptr, lw.k_dt, kr, sc.q8_t.data(), nb_model, out);
+                    sc.k_batch[kr] = out[0] + (lw.kb_ptr ? lw.kb_ptr[kr] : 0.0f);
+                } else {
+                    const int vr = row - q_dim - kv_dim;
+                    dot_row_dispatch_q8k_t<1>(lw.v_ptr, lw.v_dt, vr, sc.q8_t.data(), nb_model, out);
+                    sc.v_batch[vr] = out[0] + (lw.vb_ptr ? lw.vb_ptr[vr] : 0.0f);
+                }
+            }
+            const double dt = ms_since(tt0, clk::now());
+            if (tid >= 0 && tid < 64) th_ms[tid] = dt;
+        }
+        #pragma omp barrier
+        #pragma omp master
+        {
+            const double wall = ms_since(tw0, clk::now());
+            _accum_omp_timing(th_ms, n_th, wall, prof.qkv_wall_ms, prof.qkv_compute_avg_ms, prof.qkv_imbalance_ms, prof.qkv_omp_sync_ms);
+        }
+    }
+
+    // 2a. RoPE + KV Cache Update
+    if constexpr (COOP) {
+        const int total_rope_heads = n_heads + n_kv_heads;
+        #pragma omp master
+        { tw0 = clk::now(); }
+        const auto tt0 = clk::now();
+        #pragma omp for schedule(static) nowait
+        for (int idx = 0; idx < total_rope_heads; ++idx) {
+            if (idx < n_heads) {
+                float* qh = sc.q_batch.data() + idx * head_dim;
+                for (int d = 0; d < half_dim; ++d) {
+                    const float x0 = qh[d], x1 = qh[d + half_dim];
+                    qh[d] = x0 * cos_tile[d] - x1 * sin_tile[d];
+                    qh[d + half_dim] = x0 * sin_tile[d] + x1 * cos_tile[d];
+                }
+            } else {
+                const int h = idx - n_heads;
+                float* kh = sc.k_batch.data() + h * head_dim;
+                for (int d = 0; d < half_dim; ++d) {
+                    const float x0 = kh[d], x1 = kh[d + half_dim];
+                    kh[d] = x0 * cos_tile[d] - x1 * sin_tile[d];
+                    kh[d + half_dim] = x0 * sin_tile[d] + x1 * cos_tile[d];
+                }
+                if (tile_start_pos < max_ctx) {
+                    const float* vh = sc.v_batch.data() + h * head_dim;
+                    const size_t dst_off = (static_cast<size_t>(tile_start_pos) * n_kv_heads + h) * head_dim;
+                    memcpy(k_layer + dst_off, kh, static_cast<size_t>(head_dim) * sizeof(float));
+                    memcpy(v_layer + dst_off, vh, static_cast<size_t>(head_dim) * sizeof(float));
+                }
+            }
+        }
+        const double dt = ms_since(tt0, clk::now());
+        if (tid >= 0 && tid < 64) th_ms[tid] = dt;
+        #pragma omp barrier
+        #pragma omp master
+        {
+            const double wall = ms_since(tw0, clk::now());
+            prof.rope_kv_ms += wall;
+            double d_imb = 0.0, d_avg = 0.0, d_sync = 0.0, d_w = 0.0;
+            _accum_omp_timing(th_ms, n_th, wall, d_w, d_avg, d_imb, d_sync);
+            prof.flash_attn_omp_sync_ms += d_sync;
+            tw0 = clk::now();
+        }
+        #pragma omp barrier
+    } else {
+        #pragma omp master
+        {
+            const auto t0 = clk::now();
+            float* q_tok = sc.q_batch.data();
+            float* k_tok = sc.k_batch.data();
+            float* v_tok = sc.v_batch.data();
+            for (int h = 0; h < n_heads; ++h) {
+                float* qh = q_tok + h * head_dim;
+                for (int d = 0; d < half_dim; ++d) {
+                    const float x0 = qh[d], x1 = qh[d + half_dim];
+                    qh[d] = x0 * cos_tile[d] - x1 * sin_tile[d];
+                    qh[d + half_dim] = x0 * sin_tile[d] + x1 * cos_tile[d];
+                }
+            }
+            for (int h = 0; h < n_kv_heads; ++h) {
+                float* kh = k_tok + h * head_dim;
+                for (int d = 0; d < half_dim; ++d) {
+                    const float x0 = kh[d], x1 = kh[d + half_dim];
+                    kh[d] = x0 * cos_tile[d] - x1 * sin_tile[d];
+                    kh[d + half_dim] = x0 * sin_tile[d] + x1 * cos_tile[d];
+                }
+            }
+            if (tile_start_pos < max_ctx) {
+                memcpy(k_layer + static_cast<size_t>(tile_start_pos) * kv_dim, k_tok, static_cast<size_t>(kv_dim) * sizeof(float));
+                memcpy(v_layer + static_cast<size_t>(tile_start_pos) * kv_dim, v_tok, static_cast<size_t>(kv_dim) * sizeof(float));
+            }
+            const auto t1 = clk::now();
+            prof.rope_kv_ms += ms_since(t0, t1);
+            tw0 = t1;
+        }
+        #pragma omp barrier
+        #pragma omp master
+        {
+            prof.flash_attn_omp_sync_ms += ms_since(tw0, clk::now());
+            tw0 = clk::now();
+        }
+        #pragma omp barrier
+    }
+
+    // 2b. GQA FlashAttention
+    {
+        const int kv_group_size = (n_kv_heads > 0) ? (n_heads / n_kv_heads) : 1;
+        const float attn_scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+        const int seq_len = (tile_start_pos + 1 < max_ctx) ? (tile_start_pos + 1) : max_ctx;
+        if (seq_len > 0) {
+            constexpr int TILE_SIZE = 64;
+            const auto tt0 = clk::now();
+            #pragma omp for schedule(static) nowait
+            for (int h = 0; h < n_heads; ++h) {
+                const int kv_h = h / kv_group_size;
+                const float* q_h = sc.q_batch.data() + h * head_dim;
+                float* out_h = sc.attn_out.data() + h * head_dim;
+                float m_prev = -1e30f;
+                float l_prev = 0.0f;
+                for (int d = 0; d < head_dim; ++d) out_h[d] = 0.0f;
+                float tile_scores[TILE_SIZE];
+                for (int tile_start = 0; tile_start < seq_len; tile_start += TILE_SIZE) {
+                    const int tile_end = (tile_start + TILE_SIZE < seq_len) ? (tile_start + TILE_SIZE) : seq_len;
+                    const int cur_tile_len = tile_end - tile_start;
+                    float m_tile = -1e30f;
+                    for (int t = 0; t < cur_tile_len; ++t) {
+                        const int p = tile_start + t;
+                        const float* k_hp = k_layer + (static_cast<size_t>(p) * n_kv_heads + kv_h) * head_dim;
+                        float dot = 0.0f;
+                        #pragma omp simd reduction(+:dot)
+                        for (int d = 0; d < head_dim; ++d) dot += q_h[d] * k_hp[d];
+                        const float s = dot * attn_scale;
+                        tile_scores[t] = s;
+                        if (s > m_tile) m_tile = s;
+                    }
+                    const float m_new = (m_prev > m_tile) ? m_prev : m_tile;
+                    const float alpha = (m_prev > -1e20f) ? std::exp(m_prev - m_new) : 0.0f;
+                    l_prev *= alpha;
+                    for (int d = 0; d < head_dim; ++d) out_h[d] *= alpha;
+                    for (int t = 0; t < cur_tile_len; ++t) {
+                        const int p = tile_start + t;
+                        const float exp_val = std::exp(tile_scores[t] - m_new);
+                        l_prev += exp_val;
+                        const float* v_hp = v_layer + (static_cast<size_t>(p) * n_kv_heads + kv_h) * head_dim;
+                        #pragma omp simd
+                        for (int d = 0; d < head_dim; ++d) out_h[d] += exp_val * v_hp[d];
+                    }
+                    m_prev = m_new;
+                }
+                if (l_prev > 0.0f) {
+                    const float inv_l = 1.0f / l_prev;
+                    for (int d = 0; d < head_dim; ++d) out_h[d] *= inv_l;
+                }
+            }
+            const double dt = ms_since(tt0, clk::now());
+            if (tid >= 0 && tid < 64) th_ms[tid] = dt;
+        } else {
+            if (tid >= 0 && tid < 64) th_ms[tid] = 0.0;
+        }
+        #pragma omp barrier
+        #pragma omp master
+        {
+            const double wall = ms_since(tw0, clk::now());
+            _accum_omp_timing(th_ms, n_th, wall, prof.flash_attn_wall_ms, prof.flash_attn_compute_avg_ms, prof.flash_attn_imbalance_ms, prof.flash_attn_omp_sync_ms);
+        }
+    }
+
+    // 3. Attention Output Projection + Residual Add
+    if (lw.ao_ptr) {
+        if constexpr (COOP) {
+            #pragma omp master
+            { tw0 = clk::now(); }
+            const auto tt0 = clk::now();
+            #pragma omp for schedule(static) nowait
+            for (int b = 0; b < nb_q; ++b) {
+                quantize_q8k_block_slice<1>(sc.attn_out.data(), q_dim, b, sc.q8_t.data(), nullptr);
+            }
+            const double dt = ms_since(tt0, clk::now());
+            if (tid >= 0 && tid < 64) th_ms[tid] = dt;
+            #pragma omp barrier
+            #pragma omp master
+            {
+                const double wall = ms_since(tw0, clk::now());
+                prof.attn_out_quant_ms += wall;
+                double d_imb = 0.0, d_avg = 0.0, d_sync = 0.0, d_w = 0.0;
+                _accum_omp_timing(th_ms, n_th, wall, d_w, d_avg, d_imb, d_sync);
+                prof.attn_out_omp_sync_ms += d_sync;
+                tw0 = clk::now();
+            }
+            #pragma omp barrier
+        } else {
+            #pragma omp master
+            {
+                const auto tq0 = clk::now();
+                quantize_batch_q8_K_transposed(sc.attn_out.data(), q_dim, 1, sc.q8_t.data(), nullptr);
+                const auto tq1 = clk::now();
+                prof.attn_out_quant_ms += ms_since(tq0, tq1);
+                tw0 = tq1;
+            }
+            #pragma omp barrier
+            #pragma omp master
+            {
+                prof.attn_out_omp_sync_ms += ms_since(tw0, clk::now());
+                tw0 = clk::now();
+            }
+            #pragma omp barrier
+        }
+        {
+            const auto tt0 = clk::now();
+            #pragma omp for schedule(static) nowait
+            for (int row = 0; row < d_model; ++row) {
+                float out[1];
+                dot_row_dispatch_q8k_t<1>(lw.ao_ptr, lw.ao_dt, row, sc.q8_t.data(), nb_q, out);
+                x_tile[row] += out[0];
+            }
+            const double dt = ms_since(tt0, clk::now());
+            if (tid >= 0 && tid < 64) th_ms[tid] = dt;
+        }
+        #pragma omp barrier
+        #pragma omp master
+        {
+            const double wall = ms_since(tw0, clk::now());
+            _accum_omp_timing(th_ms, n_th, wall, prof.attn_out_wall_ms, prof.attn_out_compute_avg_ms, prof.attn_out_imbalance_ms, prof.attn_out_omp_sync_ms);
+        }
+    }
+
+    // 4-6. FFN Block (active==1)
+    if (lw.active == 1) {
+        const bool use_particle_mask = (
+            p_desc && p_desc->active && p_desc->u_proj && p_desc->v_proj &&
+            p_desc->rank > 0 && p_desc->n_clusters > 0 && p_desc->cluster_size > 0
+        );
+
+        if (lw.gate_ptr && lw.up_ptr) {
+            if constexpr (COOP) {
+                #pragma omp master
+                { tw0 = clk::now(); }
+                float inv_rms = lw.fn_ptr ? calc_inv_rms_exact_f32(x_tile, d_model, eps) : 1.0f;
+                const auto tt0 = clk::now();
+                #pragma omp for schedule(static) nowait
+                for (int b = 0; b < nb_model; ++b) {
+                    const float* src = x_tile + b * QK_K;
+                    float* dst = sc.x_norm.data() + b * QK_K;
+                    if (lw.fn_ptr) {
+                        const float* w = lw.fn_ptr + b * QK_K;
+                        #pragma omp simd
+                        for (int k = 0; k < QK_K; ++k) dst[k] = (src[k] * inv_rms) * w[k];
+                    } else {
+                        memcpy(dst, src, static_cast<size_t>(QK_K) * sizeof(float));
+                    }
+                    quantize_q8k_block_slice<1>(sc.x_norm.data(), d_model, b, sc.q8_t.data(), nullptr);
+                }
+                const double dt = ms_since(tt0, clk::now());
+                if (tid >= 0 && tid < 64) th_ms[tid] = dt;
+                #pragma omp barrier
+                #pragma omp master
+                {
+                    const double wall = ms_since(tw0, clk::now());
+                    prof.ffn_quant_ms += wall;
+                    double d_imb = 0.0, d_avg = 0.0, d_sync = 0.0, d_w = 0.0;
+                    _accum_omp_timing(th_ms, n_th, wall, d_w, d_avg, d_imb, d_sync);
+                    prof.gate_up_omp_sync_ms += d_sync;
+                    tw0 = clk::now();
+                }
+                if (use_particle_mask) {
+                    const int R = p_desc->rank;
+                    const auto tu0 = clk::now();
+                    #pragma omp for schedule(static) nowait
+                    for (int r = 0; r < R; ++r) {
+                        sc.p_rank[r] = dot_f32_avx2(p_desc->u_proj + static_cast<size_t>(r) * d_model, sc.x_norm.data(), d_model);
+                    }
+                    const double dut = ms_since(tu0, clk::now());
+                    if (tid >= 0 && tid < 64) th_ms[tid] = dut;
+                    #pragma omp barrier
+                    #pragma omp master
+                    {
+                        const double u_wall = ms_since(tw0, clk::now());
+                        _accum_omp_timing(th_ms, n_th, u_wall, prof.router_u_wall_ms, prof.router_u_compute_avg_ms, prof.router_u_imbalance_ms, prof.router_u_omp_sync_ms);
+                        const auto tr0 = clk::now();
+                        router_finish_from_rank(*p_desc, 1, d_ffn, sc, stats_out);
+                        const auto tr1 = clk::now();
+                        prof.router_total_ms += u_wall + ms_since(tr0, tr1);
+                        tw0 = tr1;
+                    }
+                    #pragma omp barrier
+                    #pragma omp master
+                    {
+                        prof.gate_up_omp_sync_ms += ms_since(tw0, clk::now());
+                        tw0 = clk::now();
+                    }
+                    #pragma omp barrier
+                } else {
+                    #pragma omp barrier
+                }
+            } else {
+                #pragma omp master
+                {
+                    const auto t0 = clk::now();
+                    if (lw.fn_ptr) rms_norm_f32(x_tile, lw.fn_ptr, sc.x_norm.data(), d_model, eps);
+                    else memcpy(sc.x_norm.data(), x_tile, static_cast<size_t>(d_model) * sizeof(float));
+                    const auto t1 = clk::now();
+                    prof.ffn_rmsnorm_ms += ms_since(t0, t1);
+                    quantize_batch_q8_K_transposed(sc.x_norm.data(), d_model, 1, sc.q8_t.data(), nullptr);
+                    const auto t2 = clk::now();
+                    prof.ffn_quant_ms += ms_since(t1, t2);
+                    if (use_particle_mask) {
+                        const int R = p_desc->rank;
+                        for (int r = 0; r < R; ++r) {
+                            sc.p_rank[r] = dot_f32_avx2(p_desc->u_proj + static_cast<size_t>(r) * d_model, sc.x_norm.data(), d_model);
+                        }
+                        router_finish_from_rank(*p_desc, 1, d_ffn, sc, stats_out);
+                        const auto t3 = clk::now();
+                        prof.router_total_ms += ms_since(t2, t3);
+                        tw0 = t3;
+                    } else {
+                        tw0 = t2;
+                    }
+                }
+                #pragma omp barrier
+                #pragma omp master
+                {
+                    prof.gate_up_omp_sync_ms += ms_since(tw0, clk::now());
+                    tw0 = clk::now();
+                }
+                #pragma omp barrier
+            }
+
+            if (use_particle_mask) {
+                const auto tt0 = clk::now();
+                #pragma omp for schedule(guided) nowait
+                for (int row = 0; row < d_ffn; ++row) {
+                    if (!sc.row_active[row]) {
+                        sc.act_batch[row] = 0.0f;
+                        continue;
+                    }
+                    float g[1];
+                    dot_row_dispatch_q8k_t<1>(lw.gate_ptr, lw.gate_dt, row, sc.q8_t.data(), nb_model, g);
+                    if (g[0] < gate_threshold) {
+                        sc.act_batch[row] = 0.0f;
+                        continue;
+                    }
+                    float u[1];
+                    dot_row_dispatch_q8k_t<1>(lw.up_ptr, lw.up_dt, row, sc.q8_t.data(), nb_model, u);
+                    const float silu = g[0] / (1.0f + std::exp(-g[0]));
+                    sc.act_batch[row] = silu * u[0];
+                }
+                const double dt = ms_since(tt0, clk::now());
+                if (tid >= 0 && tid < 64) th_ms[tid] = dt;
+                #pragma omp barrier
+                #pragma omp master
+                {
+                    const double wall = ms_since(tw0, clk::now());
+                    _accum_omp_timing(th_ms, n_th, wall, prof.gate_up_wall_ms, prof.gate_up_compute_avg_ms, prof.gate_up_imbalance_ms, prof.gate_up_omp_sync_ms);
+                }
+            }
+        }
+
+        if (lw.down_ptr && lw.down_dt != 102) {
+            uint8_t* active_mask = (use_particle_mask || gate_threshold > -1e8f) ? sc.blk_active.data() : nullptr;
+            if constexpr (COOP) {
+                #pragma omp master
+                { tw0 = clk::now(); }
+                const auto tt0 = clk::now();
+                #pragma omp for schedule(static) nowait
+                for (int b = 0; b < nb_ffn; ++b) {
+                    quantize_q8k_block_slice<1>(sc.act_batch.data(), d_ffn, b, sc.q8_t.data(), active_mask);
+                }
+                const double dt = ms_since(tt0, clk::now());
+                if (tid >= 0 && tid < 64) th_ms[tid] = dt;
+                #pragma omp barrier
+                #pragma omp master
+                {
+                    const double wall = ms_since(tw0, clk::now());
+                    prof.down_quant_ms += wall;
+                    double d_imb = 0.0, d_avg = 0.0, d_sync = 0.0, d_w = 0.0;
+                    _accum_omp_timing(th_ms, n_th, wall, d_w, d_avg, d_imb, d_sync);
+                    prof.down_omp_sync_ms += d_sync;
+                    tw0 = clk::now();
+                }
+                #pragma omp barrier
+            } else {
+                #pragma omp master
+                {
+                    const auto tq0 = clk::now();
+                    quantize_batch_q8_K_transposed(sc.act_batch.data(), d_ffn, 1, sc.q8_t.data(), active_mask);
+                    const auto tq1 = clk::now();
+                    prof.down_quant_ms += ms_since(tq0, tq1);
+                    tw0 = tq1;
+                }
+                #pragma omp barrier
+                #pragma omp master
+                {
+                    prof.down_omp_sync_ms += ms_since(tw0, clk::now());
+                    tw0 = clk::now();
+                }
+                #pragma omp barrier
+            }
+            {
+                const auto tt0 = clk::now();
+                #pragma omp for schedule(static) nowait
+                for (int row = 0; row < d_model; ++row) {
+                    float out[1];
+                    dot_row_dispatch_q8k_t<1>(lw.down_ptr, lw.down_dt, row, sc.q8_t.data(), nb_ffn, out, active_mask);
+                    x_tile[row] += out[0];
+                }
+                const double dt = ms_since(tt0, clk::now());
+                if (tid >= 0 && tid < 64) th_ms[tid] = dt;
+            }
+            #pragma omp barrier
+            #pragma omp master
+            {
+                const double wall = ms_since(tw0, clk::now());
+                _accum_omp_timing(th_ms, n_th, wall, prof.down_wall_ms, prof.down_compute_avg_ms, prof.down_imbalance_ms, prof.down_omp_sync_ms);
+            }
+        }
+    }
+}
+
+extern "C" {
+
+EXPORT_API void unified_forward_layers_profile_avx2(
+    const LayerDescC* layers,
+    const ParticleLayerDescC* p_layers,
+    int num_layers,
+    float* __restrict__ x_batch,
+    float* __restrict__ k_cache,
+    float* __restrict__ v_cache,
+    int start_pos,
+    int max_ctx,
+    int d_model,
+    int num_heads,
+    int num_kv_heads,
+    int head_dim,
+    int d_ffn,
+    float eps,
+    float freq_base,
+    float gate_threshold,
+    uint64_t* stats_out,
+    Part1KernelProfileC* prof_out
+) {
+    if (!layers || num_layers <= 0 || !prof_out) return;
+    static UnifiedScratch prof_sc;
+    const int q_dim = num_heads * head_dim;
+    const int kv_dim = num_kv_heads * head_dim;
+    const int half_dim = head_dim / 2;
+    int max_rank = 128;
+    int max_clusters = 512;
+    if (p_layers) {
+        for (int l = 0; l < num_layers; ++l) {
+            if (p_layers[l].rank > max_rank) max_rank = p_layers[l].rank;
+            if (p_layers[l].n_clusters > max_clusters) max_clusters = p_layers[l].n_clusters;
+        }
+    }
+    prof_sc.ensure(1, 1, d_model, q_dim, kv_dim, d_ffn, half_dim, max_rank, max_clusters);
+
+    const auto tot0 = std::chrono::steady_clock::now();
+    float inv_freq[256];
+    for (int d = 0; d < half_dim; ++d) {
+        inv_freq[d] = std::pow(freq_base, -2.0f * static_cast<float>(d) / static_cast<float>(head_dim));
+    }
+    const float pos_f = static_cast<float>(start_pos);
+    float* ct = prof_sc.cos_tab.data();
+    float* st = prof_sc.sin_tab.data();
+    for (int d = 0; d < half_dim; ++d) {
+        const float ang = pos_f * inv_freq[d];
+        ct[d] = std::cos(ang);
+        st[d] = std::sin(ang);
+    }
+
+    const size_t kv_layer_stride = static_cast<size_t>(max_ctx) * kv_dim;
+    if (g_persistent_omp == 1 || g_persistent_omp == 2) {
+        double th_ms[64] = {0.0};
+        int n_th = 1;
+        std::chrono::steady_clock::time_point tw0 = tot0;
+        const bool coop = (g_persistent_omp == 2);
+        #pragma omp parallel
+        {
+            #pragma omp single
+            { n_th = omp_get_num_threads(); }
+            for (int l = 0; l < num_layers; ++l) {
+                const LayerDescC& lw = layers[l];
+                if (!lw.active) continue;
+                const ParticleLayerDescC* pd = p_layers ? &p_layers[l] : nullptr;
+                float* k_layer = k_cache + static_cast<size_t>(l) * kv_layer_stride;
+                float* v_layer = v_cache + static_cast<size_t>(l) * kv_layer_stride;
+                if (coop) {
+                    unified_run_layer_persistent_profile_b1<true>(
+                        lw, x_batch, k_layer, v_layer, ct, st, start_pos, max_ctx,
+                        d_model, num_heads, num_kv_heads, head_dim, d_ffn, eps, gate_threshold,
+                        prof_sc, pd, stats_out, *prof_out, th_ms, n_th, tw0
+                    );
+                } else {
+                    unified_run_layer_persistent_profile_b1<false>(
+                        lw, x_batch, k_layer, v_layer, ct, st, start_pos, max_ctx,
+                        d_model, num_heads, num_kv_heads, head_dim, d_ffn, eps, gate_threshold,
+                        prof_sc, pd, stats_out, *prof_out, th_ms, n_th, tw0
+                    );
+                }
+            }
+        }
+    } else {
+        for (int l = 0; l < num_layers; ++l) {
+            const LayerDescC& lw = layers[l];
+            if (!lw.active) continue;
+            const ParticleLayerDescC* pd = p_layers ? &p_layers[l] : nullptr;
+            float* k_layer = k_cache + static_cast<size_t>(l) * kv_layer_stride;
+            float* v_layer = v_cache + static_cast<size_t>(l) * kv_layer_stride;
+            unified_run_layer_profiled_b1(
+                lw, x_batch, k_layer, v_layer, ct, st, start_pos, max_ctx,
+                d_model, num_heads, num_kv_heads, head_dim, d_ffn, eps, gate_threshold,
+                prof_sc, pd, stats_out, *prof_out
+            );
+        }
+    }
+    prof_out->total_wall_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tot0).count();
 }
 
 static inline void quantize_block_q3_K(const float* __restrict__ x, block_q3_K* blk) {
@@ -3857,6 +6288,521 @@ EXPORT_API void permute_ffn_down_q3k_avx2(
             quantize_block_q3_K(tmp_out.data() + b * QK_K, row_dst + b);
         }
     }
+}
+
+EXPORT_API void dequantize_q3_64_avx2(
+    const void* __restrict__ src,
+    float* __restrict__ out_f32,
+    int64_t n_weights
+) {
+    const block_q3_64* blks = static_cast<const block_q3_64*>(src);
+    const int64_t n_blk = n_weights / 64;
+    #pragma omp parallel for schedule(static)
+    for (int64_t b = 0; b < n_blk; ++b) {
+        dequantize_block_q3_64(blks + b, out_f32 + b * 64);
+    }
+}
+
+EXPORT_API void quantize_q3_64_avx2(
+    const float* __restrict__ in_f32,
+    void* __restrict__ dst,
+    int64_t n_weights
+) {
+    block_q3_64* blks = static_cast<block_q3_64*>(dst);
+    const int64_t n_blk = n_weights / 64;
+    #pragma omp parallel for schedule(static)
+    for (int64_t b = 0; b < n_blk; ++b) {
+        quantize_block_q3_64(in_f32 + b * 64, blks + b);
+    }
+}
+
+EXPORT_API void permute_ffn_down_q3_64_avx2(
+    const void* __restrict__ src,
+    void* __restrict__ dst,
+    const int32_t* __restrict__ perm,
+    int out_dim,
+    int in_dim,
+    int src_dtype
+) {
+    const uint8_t* sb = static_cast<const uint8_t*>(src);
+    block_q3_64* db = static_cast<block_q3_64*>(dst);
+    const int nb = in_dim / QK_K;
+    const int nc64 = in_dim / 64;
+    const int src_blk_bytes = get_ggml_block_bytes(src_dtype);
+    const size_t src_row_bytes = static_cast<size_t>(nb) * src_blk_bytes;
+
+    #pragma omp parallel
+    {
+        std::vector<float> tmp_in(in_dim);
+        std::vector<float> tmp_out(in_dim);
+        #pragma omp for schedule(static)
+        for (int row = 0; row < out_dim; ++row) {
+            const uint8_t* row_src = sb + static_cast<size_t>(row) * src_row_bytes;
+            for (int b = 0; b < nb; ++b) {
+                dequantize_256(src_dtype, row_src + b * src_blk_bytes, tmp_in.data() + b * QK_K);
+            }
+            const float* src_vec = tmp_in.data();
+            if (perm) {
+                for (int j = 0; j < in_dim; ++j) {
+                    tmp_out[j] = tmp_in[perm[j]];
+                }
+                src_vec = tmp_out.data();
+            }
+            block_q3_64* row_dst = db + static_cast<size_t>(row) * nc64;
+            for (int c = 0; c < nc64; ++c) {
+                quantize_block_q3_64(src_vec + c * 64, row_dst + c);
+            }
+        }
+    }
+}
+
+EXPORT_API void ggml_gemv_q3_64_avx2(
+    const void* __restrict__ raw_tensor,
+    const float* __restrict__ x,
+    float* __restrict__ y,
+    int in_dim,
+    int out_dim
+) {
+    const block_q3_64* blocks = static_cast<const block_q3_64*>(raw_tensor);
+    const int num_blocks_per_row = in_dim / QK_K;
+    const int num_c64 = in_dim / 64;
+
+    block_q8_K q8_stack[128];
+    std::vector<block_q8_K> q8_heap;
+    block_q8_K* qx = q8_stack;
+    if (num_blocks_per_row > 128) {
+        q8_heap.resize(num_blocks_per_row);
+        qx = q8_heap.data();
+    }
+    quantize_row_q8_K(x, qx, in_dim);
+
+    #pragma omp parallel for schedule(static)
+    for (int row = 0; row < out_dim; ++row) {
+        float val = 0.0f;
+        dot_row_q3_64_q8k_t<1>(blocks + static_cast<size_t>(row) * num_c64, qx, num_c64, &val, nullptr);
+        y[row] = val;
+    }
+}
+
+EXPORT_API void ggml_gemv_q3_64_active_avx2(
+    const void* __restrict__ raw_tensor,
+    const float* __restrict__ x,
+    float* __restrict__ y,
+    int in_dim,
+    int out_dim,
+    const uint8_t* __restrict__ c64_active
+) {
+    const block_q3_64* blocks = static_cast<const block_q3_64*>(raw_tensor);
+    const int num_blocks_per_row = in_dim / QK_K;
+    const int num_c64 = in_dim / 64;
+
+    block_q8_K q8_stack[128];
+    std::vector<block_q8_K> q8_heap;
+    block_q8_K* qx = q8_stack;
+    if (num_blocks_per_row > 128) {
+        q8_heap.resize(num_blocks_per_row);
+        qx = q8_heap.data();
+    }
+    quantize_batch_q8_K_transposed_c64(x, in_dim, 1, qx, c64_active);
+
+    int active_list[512];
+    int n_act = 0;
+    for (int c = 0; c < num_c64 && n_act < 512; ++c) {
+        if (!c64_active || c64_active[c]) active_list[n_act++] = c;
+    }
+
+    #pragma omp parallel for schedule(static)
+    for (int row = 0; row < out_dim; ++row) {
+        float val = 0.0f;
+        dot_row_q3_64_list_q8k_t<1>(blocks + static_cast<size_t>(row) * num_c64, qx, active_list, n_act, &val);
+        y[row] = val;
+    }
+}
+
+// ============================================================================
+// Native C++ AVX2 INT8 EAGLE Draft Head (replaces 40ms PyTorch CPU overhead)
+// ============================================================================
+struct EagleCppWeights {
+    int d_model;
+    int d_draft;
+    int vocab_size;
+    int num_blocks;
+    int use_ctx_attn;
+    int max_ctx_len;
+    int n_heads;
+
+    const int8_t* proj_h_q;
+    const float*  proj_h_s;
+
+    const float* h_norm_w;
+    const float* h_norm_b;
+
+    const float*  ctx_pos_emb;
+    const float*  ctx_q_norm_w;
+    const float*  ctx_q_norm_b;
+    const float*  ctx_kv_norm_w;
+    const float*  ctx_kv_norm_b;
+    const int8_t* ctx_q_q;
+    const float*  ctx_q_s;
+    const int8_t* ctx_k_q;
+    const float*  ctx_k_s;
+    const int8_t* ctx_v_q;
+    const float*  ctx_v_s;
+    const int8_t* ctx_o_q;
+    const float*  ctx_o_s;
+
+    const int8_t* fuse_q;
+    const float*  fuse_s;
+    const float*  fuse_norm_w;
+    const float*  fuse_norm_b;
+
+    const float*  const* blk_norm_w;
+    const float*  const* blk_norm_b;
+    const int8_t* const* blk_gu_q;
+    const float*  const* blk_gu_s;
+    const int8_t* const* blk_down_q;
+    const float*  const* blk_down_s;
+
+    const float* out_norm_w;
+    const float* out_norm_b;
+
+    const float*  tok_emb_f32;
+    const int8_t* lm_head_q;
+    const float*  lm_head_s;
+};
+
+static inline float eagle_quantize_x_i8(const float* __restrict__ x, int8_t* __restrict__ x_q, int n) {
+    float max_abs = 0.0f;
+    for (int i = 0; i < n; ++i) {
+        float v = x[i];
+        float a = v < 0.0f ? -v : v;
+        if (a > max_abs) max_abs = a;
+    }
+    if (max_abs < 1e-8f) {
+        memset(x_q, 0, static_cast<size_t>(n));
+        return 0.0f;
+    }
+    const float scale = max_abs / 127.0f;
+    const float inv_scale = 127.0f / max_abs;
+    for (int i = 0; i < n; ++i) {
+        int q = static_cast<int>(std::lround(x[i] * inv_scale));
+        if (q > 127) q = 127;
+        else if (q < -127) q = -127;
+        x_q[i] = static_cast<int8_t>(q);
+    }
+    return scale;
+}
+
+static inline int32_t eagle_dot_i8_avx2(const int8_t* __restrict__ w, const int8_t* __restrict__ x, int n) {
+    __m256i acc0 = _mm256_setzero_si256();
+    __m256i acc1 = _mm256_setzero_si256();
+    int i = 0;
+    for (; i + 32 <= n; i += 32) {
+        __m256i w0 = _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w + i)));
+        __m256i x0 = _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(x + i)));
+        __m256i w1 = _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w + i + 16)));
+        __m256i x1 = _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(x + i + 16)));
+        acc0 = _mm256_add_epi32(acc0, _mm256_madd_epi16(w0, x0));
+        acc1 = _mm256_add_epi32(acc1, _mm256_madd_epi16(w1, x1));
+    }
+    for (; i + 16 <= n; i += 16) {
+        __m256i w0 = _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w + i)));
+        __m256i x0 = _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(x + i)));
+        acc0 = _mm256_add_epi32(acc0, _mm256_madd_epi16(w0, x0));
+    }
+    __m256i sum256 = _mm256_add_epi32(acc0, acc1);
+    __m128i hi = _mm256_extracti128_si256(sum256, 1);
+    __m128i lo = _mm256_castsi256_si128(sum256);
+    __m128i sum128 = _mm_add_epi32(lo, hi);
+    sum128 = _mm_add_epi32(sum128, _mm_srli_si128(sum128, 8));
+    sum128 = _mm_add_epi32(sum128, _mm_srli_si128(sum128, 4));
+    int32_t res = _mm_cvtsi128_si32(sum128);
+    for (; i < n; ++i) {
+        res += static_cast<int32_t>(w[i]) * static_cast<int32_t>(x[i]);
+    }
+    return res;
+}
+
+static inline void eagle_gemv_i8_vec(
+    const int8_t* __restrict__ w_q,
+    const float* __restrict__ w_s,
+    const float* __restrict__ x_f32,
+    float* __restrict__ y_f32,
+    int out_dim,
+    int in_dim,
+    int8_t* __restrict__ x_q_scratch,
+    bool use_omp
+) {
+    const float x_scale = eagle_quantize_x_i8(x_f32, x_q_scratch, in_dim);
+    if (x_scale == 0.0f) {
+        memset(y_f32, 0, static_cast<size_t>(out_dim) * sizeof(float));
+        return;
+    }
+    if (use_omp) {
+        #pragma omp parallel for schedule(static)
+        for (int r = 0; r < out_dim; ++r) {
+            const int32_t dot = eagle_dot_i8_avx2(w_q + static_cast<size_t>(r) * in_dim, x_q_scratch, in_dim);
+            y_f32[r] = static_cast<float>(dot) * (w_s[r] * x_scale);
+        }
+    } else {
+        for (int r = 0; r < out_dim; ++r) {
+            const int32_t dot = eagle_dot_i8_avx2(w_q + static_cast<size_t>(r) * in_dim, x_q_scratch, in_dim);
+            y_f32[r] = static_cast<float>(dot) * (w_s[r] * x_scale);
+        }
+    }
+}
+
+static inline void eagle_layernorm_f32(
+    const float* __restrict__ x,
+    const float* __restrict__ w,
+    const float* __restrict__ b,
+    float* __restrict__ y,
+    int n
+) {
+    double sum = 0.0;
+    for (int i = 0; i < n; ++i) sum += static_cast<double>(x[i]);
+    const float mean = static_cast<float>(sum / static_cast<double>(n));
+    double var = 0.0;
+    for (int i = 0; i < n; ++i) {
+        double d = static_cast<double>(x[i] - mean);
+        var += d * d;
+    }
+    const float inv_std = 1.0f / std::sqrt(static_cast<float>(var / static_cast<double>(n)) + 1e-5f);
+    for (int i = 0; i < n; ++i) {
+        const float xn = (x[i] - mean) * inv_std;
+        const float wi = w ? w[i] : 1.0f;
+        const float bi = b ? b[i] : 0.0f;
+        y[i] = xn * wi + bi;
+    }
+}
+
+static void eagle_step_core_i8(
+    const EagleCppWeights* EW,
+    float* __restrict__ state,
+    int prev_tok_compact,
+    const int32_t* __restrict__ ctx_slice,
+    int ctx_len,
+    float* __restrict__ logits_out
+) {
+    const int d = EW->d_draft;
+    const int d2 = d * 2;
+    std::vector<int8_t> x_q(static_cast<size_t>(d2));
+    std::vector<float> tmp1(static_cast<size_t>(d));
+    std::vector<float> tmp2(static_cast<size_t>(d2));
+
+    // Optional cross-attention over recent context tokens
+    if (EW->use_ctx_attn && ctx_slice != nullptr && ctx_len > 0) {
+        const int seq_len = std::min(ctx_len, EW->max_ctx_len);
+        const int start_pos = EW->max_ctx_len - seq_len;
+        const int n_heads = std::max(1, EW->n_heads);
+        const int head_dim = d / n_heads;
+        const float attn_scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+
+        bool has_valid = false;
+        for (int t = 0; t < seq_len; ++t) {
+            if (ctx_slice[t] != 0) { has_valid = true; break; }
+        }
+
+        if (has_valid) {
+            std::vector<float> q_vec(static_cast<size_t>(d));
+            std::vector<float> k_mat(static_cast<size_t>(seq_len) * d);
+            std::vector<float> v_mat(static_cast<size_t>(seq_len) * d);
+            std::vector<float> kv_in(static_cast<size_t>(d));
+
+            eagle_layernorm_f32(state, EW->ctx_q_norm_w, EW->ctx_q_norm_b, tmp1.data(), d);
+            eagle_gemv_i8_vec(EW->ctx_q_q, EW->ctx_q_s, tmp1.data(), q_vec.data(), d, d, x_q.data(), false);
+
+            for (int t = 0; t < seq_len; ++t) {
+                const int tid = ctx_slice[t];
+                const float* e_ptr = EW->tok_emb_f32 + static_cast<size_t>(tid) * d;
+                const float* p_ptr = EW->ctx_pos_emb + static_cast<size_t>(start_pos + t) * d;
+                for (int i = 0; i < d; ++i) tmp1[i] = e_ptr[i] + p_ptr[i];
+                eagle_layernorm_f32(tmp1.data(), EW->ctx_kv_norm_w, EW->ctx_kv_norm_b, kv_in.data(), d);
+                eagle_gemv_i8_vec(EW->ctx_k_q, EW->ctx_k_s, kv_in.data(), k_mat.data() + static_cast<size_t>(t) * d, d, d, x_q.data(), false);
+                eagle_gemv_i8_vec(EW->ctx_v_q, EW->ctx_v_s, kv_in.data(), v_mat.data() + static_cast<size_t>(t) * d, d, d, x_q.data(), false);
+            }
+
+            std::vector<float> ctx_vec(static_cast<size_t>(d), 0.0f);
+            float scores[64];
+            for (int h = 0; h < n_heads; ++h) {
+                const int h_off = h * head_dim;
+                float max_s = -1e30f;
+                for (int t = 0; t < seq_len; ++t) {
+                    if (ctx_slice[t] == 0) {
+                        scores[t] = -1e4f;
+                    } else {
+                        const float* qh = q_vec.data() + h_off;
+                        const float* kh = k_mat.data() + static_cast<size_t>(t) * d + h_off;
+                        float dot = 0.0f;
+                        for (int j = 0; j < head_dim; ++j) dot += qh[j] * kh[j];
+                        scores[t] = dot * attn_scale;
+                    }
+                    if (scores[t] > max_s) max_s = scores[t];
+                }
+                float sum_e = 0.0f;
+                for (int t = 0; t < seq_len; ++t) {
+                    scores[t] = std::exp(scores[t] - max_s);
+                    sum_e += scores[t];
+                }
+                const float inv_sum = 1.0f / (sum_e > 1e-12f ? sum_e : 1.0f);
+                float* oh = ctx_vec.data() + h_off;
+                for (int t = 0; t < seq_len; ++t) {
+                    const float w = scores[t] * inv_sum;
+                    const float* vh = v_mat.data() + static_cast<size_t>(t) * d + h_off;
+                    for (int j = 0; j < head_dim; ++j) oh[j] += w * vh[j];
+                }
+            }
+            eagle_gemv_i8_vec(EW->ctx_o_q, EW->ctx_o_s, ctx_vec.data(), tmp1.data(), d, d, x_q.data(), false);
+            for (int i = 0; i < d; ++i) state[i] += tmp1[i];
+        } else {
+            // out_proj(0) = 0 since bias=False, residual unchanged
+        }
+    }
+
+    // Fuse [state, tok_emb[prev_tok_compact]]
+    const float* tok_e = EW->tok_emb_f32 + static_cast<size_t>(prev_tok_compact) * d;
+    memcpy(tmp2.data(), state, static_cast<size_t>(d) * sizeof(float));
+    memcpy(tmp2.data() + d, tok_e, static_cast<size_t>(d) * sizeof(float));
+    eagle_gemv_i8_vec(EW->fuse_q, EW->fuse_s, tmp2.data(), tmp1.data(), d, d2, x_q.data(), false);
+    for (int i = 0; i < d; ++i) {
+        const float v = tmp1[i];
+        tmp1[i] = v / (1.0f + std::exp(-v));
+    }
+    std::vector<float> mixed(static_cast<size_t>(d));
+    eagle_layernorm_f32(tmp1.data(), EW->fuse_norm_w, EW->fuse_norm_b, mixed.data(), d);
+    for (int i = 0; i < d; ++i) state[i] += mixed[i];
+
+    // Residual SwiGLU StepBlocks
+    for (int b = 0; b < EW->num_blocks; ++b) {
+        eagle_layernorm_f32(state, EW->blk_norm_w[b], EW->blk_norm_b[b], tmp1.data(), d);
+        eagle_gemv_i8_vec(EW->blk_gu_q[b], EW->blk_gu_s[b], tmp1.data(), tmp2.data(), d2, d, x_q.data(), false);
+        for (int i = 0; i < d; ++i) {
+            const float g = tmp2[i];
+            const float u = tmp2[d + i];
+            tmp1[i] = (g / (1.0f + std::exp(-g))) * u;
+        }
+        eagle_gemv_i8_vec(EW->blk_down_q[b], EW->blk_down_s[b], tmp1.data(), mixed.data(), d, d, x_q.data(), false);
+        for (int i = 0; i < d; ++i) state[i] += mixed[i];
+    }
+
+    // out_norm + parallel AVX2 INT8 lm_head
+    eagle_layernorm_f32(state, EW->out_norm_w, EW->out_norm_b, tmp1.data(), d);
+    eagle_gemv_i8_vec(EW->lm_head_q, EW->lm_head_s, tmp1.data(), logits_out, EW->vocab_size, d, x_q.data(), true);
+}
+
+EXPORT_API int eagle_predict_draft_i8(
+    const EagleCppWeights* EW,
+    const float* __restrict__ h_norm_14b,
+    int init_tok_compact,
+    const int32_t* __restrict__ init_ctx_slice,
+    int init_ctx_len,
+    int max_draft,
+    const float* __restrict__ step_thresholds,
+    int n_thresholds,
+    float default_min_prob,
+    int32_t* __restrict__ out_compact_ids,
+    float* __restrict__ out_probs
+) {
+    if (!EW || max_draft <= 0) return 0;
+    const int d_m = EW->d_model;
+    const int d = EW->d_draft;
+    const int V = EW->vocab_size;
+
+    std::vector<int8_t> xh_q(static_cast<size_t>(d_m));
+    std::vector<float> h_proj(static_cast<size_t>(d));
+    std::vector<float> state(static_cast<size_t>(d));
+    eagle_gemv_i8_vec(EW->proj_h_q, EW->proj_h_s, h_norm_14b, h_proj.data(), d, d_m, xh_q.data(), true);
+    eagle_layernorm_f32(h_proj.data(), EW->h_norm_w, EW->h_norm_b, state.data(), d);
+
+    std::vector<float> logits(static_cast<size_t>(V));
+    int32_t ctx_buf[64] = {0};
+    int ctx_len = 0;
+    if (EW->use_ctx_attn && init_ctx_slice != nullptr && init_ctx_len > 0) {
+        ctx_len = std::min(init_ctx_len, std::min(EW->max_ctx_len, 64));
+        const int off = init_ctx_len - ctx_len;
+        for (int t = 0; t < ctx_len; ++t) ctx_buf[t] = init_ctx_slice[off + t];
+    }
+
+    int curr_idx = init_tok_compact;
+    int count = 0;
+    for (int step_idx = 0; step_idx < max_draft; ++step_idx) {
+        eagle_step_core_i8(EW, state.data(), curr_idx, ctx_len > 0 ? ctx_buf : nullptr, ctx_len, logits.data());
+
+        float max_all = logits[0];
+        int best_idx = 1;
+        float best_logit = (V > 1) ? logits[1] : -1e30f;
+        for (int j = 1; j < V; ++j) {
+            const float v = logits[j];
+            if (v > max_all) max_all = v;
+            if (v > best_logit) { best_logit = v; best_idx = j; }
+        }
+        double sum_exp = 0.0;
+        for (int j = 0; j < V; ++j) {
+            sum_exp += std::exp(static_cast<double>(logits[j] - max_all));
+        }
+        const float best_prob = static_cast<float>(std::exp(static_cast<double>(best_logit - max_all)) / sum_exp);
+        const float thresh = (step_thresholds != nullptr && step_idx < n_thresholds) ? step_thresholds[step_idx] : default_min_prob;
+
+        if (best_idx <= 0 || best_prob < thresh) {
+            break;
+        }
+        out_compact_ids[count] = best_idx;
+        out_probs[count] = best_prob;
+        count++;
+
+        curr_idx = best_idx;
+        if (ctx_len > 0) {
+            for (int t = 0; t < ctx_len - 1; ++t) ctx_buf[t] = ctx_buf[t + 1];
+            ctx_buf[ctx_len - 1] = curr_idx;
+        }
+    }
+    return count;
+}
+
+EXPORT_API int eagle_predict_branches_i8(
+    const EagleCppWeights* EW,
+    const float* __restrict__ h_norm_14b,
+    int init_tok_compact,
+    const int32_t* __restrict__ init_ctx_slice,
+    int init_ctx_len,
+    int top_k,
+    float min_prob,
+    int32_t* __restrict__ out_compact_ids
+) {
+    if (!EW || top_k <= 0) return 0;
+    const int d_m = EW->d_model;
+    const int d = EW->d_draft;
+    const int V = EW->vocab_size;
+
+    std::vector<int8_t> xh_q(static_cast<size_t>(d_m));
+    std::vector<float> h_proj(static_cast<size_t>(d));
+    std::vector<float> state(static_cast<size_t>(d));
+    eagle_gemv_i8_vec(EW->proj_h_q, EW->proj_h_s, h_norm_14b, h_proj.data(), d, d_m, xh_q.data(), true);
+    eagle_layernorm_f32(h_proj.data(), EW->h_norm_w, EW->h_norm_b, state.data(), d);
+
+    std::vector<float> logits(static_cast<size_t>(V));
+    eagle_step_core_i8(EW, state.data(), init_tok_compact, init_ctx_slice, init_ctx_len, logits.data());
+
+    float max_all = logits[0];
+    for (int j = 1; j < V; ++j) if (logits[j] > max_all) max_all = logits[j];
+    double sum_exp = 0.0;
+    for (int j = 0; j < V; ++j) sum_exp += std::exp(static_cast<double>(logits[j] - max_all));
+
+    const int pick_k = std::min(top_k + 2, V - 1);
+    std::vector<std::pair<float, int>> top_list;
+    top_list.reserve(static_cast<size_t>(V));
+    for (int j = 1; j < V; ++j) {
+        const float p = static_cast<float>(std::exp(static_cast<double>(logits[j] - max_all)) / sum_exp);
+        if (p >= min_prob) top_list.push_back({p, j});
+    }
+    const int sort_k = std::min(pick_k, static_cast<int>(top_list.size()));
+    std::partial_sort(top_list.begin(), top_list.begin() + sort_k, top_list.end(),
+                      [](const auto& a, const auto& b) { return a.first > b.first; });
+    int count = 0;
+    for (int i = 0; i < sort_k && count < top_k; ++i) {
+        out_compact_ids[count++] = top_list[i].second;
+    }
+    return count;
 }
 
 }

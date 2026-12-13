@@ -683,6 +683,7 @@ class UnifiedForwardEngine:
         self._particle_stats = torch.zeros(2, dtype=torch.int64)
         self.last_particle_rows_run = 0
         self.last_particle_rows_total = 0
+        self.last_run_telemetry: Dict[str, Any] = {}
 
         from core.eagle_head import EagleMultiTokenHead
         self.eagle_head = EagleMultiTokenHead.try_load_default()
@@ -950,7 +951,9 @@ class UnifiedForwardEngine:
                 self.lib.ggml_gemv_masked_q6_k_avx2(w_ptr, in_ptr, out_ptr, in_dim, out_dim, mask_ptr)
                 return
 
-        if dtype == 101 and hasattr(self.lib, "gemv_bitnet_base3_avx2"):
+        if dtype == 102 and hasattr(self.lib, "ggml_gemv_q3_64_avx2"):
+            self.lib.ggml_gemv_q3_64_avx2(w_ptr, in_ptr, out_ptr, in_dim, out_dim)
+        elif dtype == 101 and hasattr(self.lib, "gemv_bitnet_base3_avx2"):
             self.lib.gemv_bitnet_base3_avx2(w_ptr, in_ptr, out_ptr, in_dim, out_dim)
         elif dtype == 100 and hasattr(self.lib, "gemv_bitnet_t1_58_avx2"):
             self.lib.gemv_bitnet_t1_58_avx2(w_ptr, in_ptr, out_ptr, in_dim, out_dim)
@@ -1133,6 +1136,13 @@ class UnifiedForwardEngine:
         particle_max_frac: float = 0.50,
         particle_energy: float = 0.90,
         particle_path: Optional[str] = None,
+        particle_schedule: Optional[str] = None,
+        ignore_eos: bool = False,
+        use_prefix_cache: bool = True,
+        disable_upfront_streams: bool = False,
+        record_usage: bool = True,
+        use_eagle_draft: bool = True,
+        max_draft: Optional[int] = None,
     ) -> Iterator[str]:
         """
         Executes pure C++ AVX2 SIMD inference streaming directly from the single-file .myai container.
@@ -1142,6 +1152,7 @@ class UnifiedForwardEngine:
         self._particle_stats.zero_()
         self.last_particle_rows_run = 0
         self.last_particle_rows_total = 0
+        self.last_run_telemetry = {}
         if particles:
             try:
                 from core.particle_core import ParticleCore14B, PARTICLE_CORE_PATH
@@ -1155,16 +1166,34 @@ class UnifiedForwardEngine:
                 ):
                     self._particle_core = p_core
                     disk_clustered = bool(self.model.hyperparams.get("ffn_particle_clustered", False))
+                    pl_min = pl_max = pl_eng = None
+                    sched_msg = f"budget={particle_min_frac*100:.0f}%..{particle_max_frac*100:.0f}% (energy={particle_energy*100:.0f}%)"
+                    if particle_schedule and os.path.isfile(particle_schedule):
+                        import json as _json
+                        with open(particle_schedule, "r", encoding="utf-8") as _sf:
+                            _sc = _json.load(_sf)
+                        _layers = _sc.get("layers", [])
+                        if len(_layers) == self.num_layers:
+                            pl_min = [float(x.get("min", particle_min_frac)) for x in _layers]
+                            pl_max = [float(x.get("max", particle_max_frac)) for x in _layers]
+                            pl_eng = [float(x.get("energy", particle_energy)) for x in _layers]
+                            sched_msg = (
+                                f"adaptive={os.path.basename(particle_schedule)} "
+                                f"(energy={min(pl_eng)*100:.0f}%..{max(pl_eng)*100:.0f}%, avg={sum(pl_eng)/len(pl_eng)*100:.1f}%)"
+                            )
                     self._particle_descs = p_core.build_c_descriptors(
                         min_keep_frac=particle_min_frac,
                         max_keep_frac=particle_max_frac,
                         energy_keep=particle_energy,
                         apply_perm=(not disk_clustered),
+                        per_layer_min=pl_min,
+                        per_layer_max=pl_max,
+                        per_layer_energy=pl_eng,
                     )
                     print(
                         f"[Particles] Loaded Core Particle Router ({p_path}) | "
                         f"clusters={p_core.n_clusters}x{p_core.cluster_size} rank={p_core.rank} disk_clustered={disk_clustered} | "
-                        f"budget={particle_min_frac*100:.0f}%..{particle_max_frac*100:.0f}% (energy={particle_energy*100:.0f}%)"
+                        f"{sched_msg}"
                     )
                 elif p_core is None:
                     print(f"[Particles] Router checkpoint not found at {p_path}; running dense FFN.")
@@ -1470,6 +1499,7 @@ class UnifiedForwardEngine:
                 return False
             self.lib.rms_norm_f32(h_ptr, self.out_norm_ptr, x_norm_ptr, self.d_model, ctypes.c_float(self.eps))
             last_accepted_h_norm.copy_(x_norm_buf)
+            prev_mask_val = int(hot_tier12_mask[expected_tok].item())
             hot_tier12_mask[expected_tok] = 0
             _exec_gemv(self.lm_head_ptr, x_norm_ptr, logits_ptr, self.d_model, self.vocab_size, self.lm_head_dtype, mask_ptr=hot_tier12_mask_ptr)
             if usage_bias is not None:
@@ -1480,6 +1510,7 @@ class UnifiedForwardEngine:
             if int(top2_ids[0].item()) == expected_tok and float(top2_vals[0] - top2_vals[1]) >= 2.0 and float(top2_vals[0]) >= 10.0:
                 fast_tier12_hits[0] += 1
                 return True
+            hot_tier12_mask[expected_tok] = prev_mask_val
             return False
 
         def forward_step(token_id: int, pos: int, compute_logits: bool = True):
@@ -1836,10 +1867,12 @@ class UnifiedForwardEngine:
             accepted_tokens: List[int] = []
             accepted_tiers: List[int] = []
 
-            # 3.1 Position 0: Authentic Masked 14B LM Head GEMV (~19.9 ms)
-            _eval_lm_head(X[0].data_ptr())
-
-            main_tok = sample_next_token()
+            # 3.1 Position 0: Try Tier 1+2 fast accept (~0.6 ms) when fast_8tps & K > 1 -> Tier 1-3 fallback (~15 ms)
+            if fast_8tps and (not branch_mode) and K > 1 and _try_fast_tier12_accept(X[0].data_ptr(), candidate_tokens[1]):
+                main_tok = candidate_tokens[1]
+            else:
+                _eval_lm_head(X[0].data_ptr())
+                main_tok = sample_next_token()
             accepted_tiers.append(classify_token_tier(main_tok))
             promote_token_upward(main_tok)
             accepted_tokens.append(main_tok)
@@ -1909,9 +1942,13 @@ class UnifiedForwardEngine:
             return accepted_tokens, len(accepted_tokens), accepted_tiers
 
         # Check Prefix KV Cache (RAM + Compact FP16 Disk Cache) BEFORE prefill & upfront fetch
-        prefix_match_len, cached_next_tok, cached_top_seeds, cached_streams = self._lookup_prefix_kv(
-            prompt_tokens, k_cache, v_cache, max_ctx
-        )
+        t_gen_start = time.perf_counter()
+        if use_prefix_cache:
+            prefix_match_len, cached_next_tok, cached_top_seeds, cached_streams = self._lookup_prefix_kv(
+                prompt_tokens, k_cache, v_cache, max_ctx
+            )
+        else:
+            prefix_match_len, cached_next_tok, cached_top_seeds, cached_streams = 0, None, [], []
         self.last_prefix_reused_tokens = prefix_match_len
 
         token_to_id_map = self.vocab.get_token_to_id_map() if self.vocab else None
@@ -1968,7 +2005,7 @@ class UnifiedForwardEngine:
                         if st1 not in transition_counts:
                             transition_counts[st1] = {}
                         transition_counts[st1][st2] = transition_counts[st1].get(st2, 0) + 1
-        else:
+        elif not disable_upfront_streams:
             try:
                 import requests
 
@@ -2050,7 +2087,7 @@ class UnifiedForwardEngine:
             for seed_tid in reversed(cached_top_seeds[:16]):
                 promote_token_upward(seed_tid)
             prompt_context_locked = True
-            if not cached_streams and upfront_streams:
+            if use_prefix_cache and not cached_streams and upfront_streams:
                 self._save_prefix_kv(
                     prompt_tokens, k_cache, v_cache, next_tok, top_layer_pool[:32], upfront_streams
                 )
@@ -2059,24 +2096,33 @@ class UnifiedForwardEngine:
                 next_tok = forward_prefill_batched(prompt_tokens[prefix_match_len:], start_pos=prefix_match_len)
             else:
                 next_tok = forward_prefill_batched(prompt_tokens, start_pos=0)
-            self._save_prefix_kv(
-                prompt_tokens, k_cache, v_cache, next_tok, top_layer_pool[:32], upfront_streams
-            )
+            if use_prefix_cache:
+                self._save_prefix_kv(
+                    prompt_tokens, k_cache, v_cache, next_tok, top_layer_pool[:32], upfront_streams
+                )
 
-        if next_tok in EOS_IDS:
+        if (not ignore_eos) and (next_tok in EOS_IDS):
             return
 
+        ttft_s = time.perf_counter() - t_gen_start
+        decode_step_ms: List[float] = []
+        part1_s = 0.0
+        bridge_s = 0.0
+        lm24_s = 0.0
+        conf_s = 0.0
+        part2_s = 0.0
+        lm48_s = 0.0
+        part2_flush_sizes: List[int] = []
         record_token_tier(prefill_first_tier[0])
         chunk = self.vocab.decode_token(next_tok) if self.vocab else (
             tokenizer.decode_token(next_tok) if hasattr(tokenizer, "decode_token") else tokenizer.decode([next_tok])
         )
-        yield chunk
-
-        # Speculative Batch Sweeping with Step 3 Safety-Net Self-Healing
         accumulated_chunks.append(chunk)
         generated_token_ids.append(next_tok)
         curr_pos = last_pos + 1
         generated_count = 1
+        prev_tok_t = time.perf_counter()
+        yield chunk
 
         draft_queue: List[Tuple[int, str, str]] = []
         self.draft_audit_records = []
@@ -2294,12 +2340,13 @@ class UnifiedForwardEngine:
             return X_p2[-1].clone()
 
         while generated_count < max_tokens and curr_pos < max_ctx:
-            if next_tok in EOS_IDS:
+            if (not ignore_eos) and (next_tok in EOS_IDS):
                 break
 
             if early_exit_bridge is not None and curr_pos < max_ctx:
                 split_L = int(early_exit_bridge.exit_layer)
                 _set_layer_active_range(0, split_L)
+                t_p1_0 = time.perf_counter()
                 try:
                     X_p1 = self._run_causal_layers_batch(
                         [next_tok],
@@ -2311,20 +2358,28 @@ class UnifiedForwardEngine:
                     )
                 finally:
                     _set_layer_active_range(0, self.num_layers)
+                part1_s += time.perf_counter() - t_p1_0
 
                 if not part2_pending_h:
                     part2_start_pos = curr_pos
                 part2_pending_h.append(X_p1[0].clone())
 
+                t_br_0 = time.perf_counter()
                 with torch.no_grad():
                     h_exit_norm = early_exit_bridge(X_p1[0].unsqueeze(0)).squeeze(0).contiguous().float()
                 x_norm_buf.copy_(h_exit_norm)
+                bridge_s += time.perf_counter() - t_br_0
+
+                t_lm24_0 = time.perf_counter()
                 _eval_lm_head(x_norm_ptr, already_normed=True)
                 _apply_recent_penalties()
+                lm24_s += time.perf_counter() - t_lm24_0
 
+                t_cf_0 = time.perf_counter()
                 calib_T = max(float(early_exit_bridge.calib_temperature.item()), 1e-4)
                 p_exit = F.softmax(torch.nan_to_num(logits_buf, nan=-1e4, posinf=20.0, neginf=-20.0) / calib_T, dim=-1)
                 conf_exit = float(p_exit.max().item())
+                conf_s += time.perf_counter() - t_cf_0
 
                 if conf_exit >= float(early_exit_conf) and len(part2_pending_h) < 8:
                     early_exit_part1_hits[0] += 1
@@ -2332,11 +2387,16 @@ class UnifiedForwardEngine:
                     ee_src = f"Part-1 Early-Exit ({split_L}L, c={conf_exit:.2f})"
                 else:
                     early_exit_part2_escalations[0] += 1
+                    part2_flush_sizes.append(len(part2_pending_h))
+                    t_p2_0 = time.perf_counter()
                     h_final = _flush_part2_batch(part2_pending_h, int(part2_start_pos))
+                    part2_s += time.perf_counter() - t_p2_0
                     part2_pending_h.clear()
                     part2_start_pos = None
+                    t_lm48_0 = time.perf_counter()
                     _eval_lm_head(h_final.data_ptr(), already_normed=False)
                     accepted_tok = sample_next_token(apply_penalties=True)
+                    lm48_s += time.perf_counter() - t_lm48_0
                     ee_src = f"Part-2 Backup ({self.num_layers}L, c={conf_exit:.2f})"
 
                 if next_tok not in transition_counts:
@@ -2355,6 +2415,9 @@ class UnifiedForwardEngine:
                     tokenizer.decode_token(next_tok) if hasattr(tokenizer, "decode_token") else tokenizer.decode([next_tok])
                 )
                 accumulated_chunks.append(tok_chunk)
+                now_tok_t = time.perf_counter()
+                decode_step_ms.append((now_tok_t - prev_tok_t) * 1000.0)
+                prev_tok_t = now_tok_t
                 yield tok_chunk
 
                 self.draft_audit_records.append({
@@ -2370,7 +2433,7 @@ class UnifiedForwardEngine:
 
             # Optional Confidence-Bypass: stream ultra-confident EAGLE predictions immediately
             # without waiting per-token on the 14B sweep, then batch-sync KV cache when done.
-            if eagle_bypass > 0.0 and self.eagle_head is not None:
+            if eagle_bypass > 0.0 and use_eagle_draft and self.eagle_head is not None:
                 max_bypass = min(6, max_tokens - generated_count, max_ctx - curr_pos)
                 if max_bypass >= 1:
                     recent_ctx = (prompt_tokens + generated_token_ids)[-8:]
@@ -2412,6 +2475,9 @@ class UnifiedForwardEngine:
                                 tokenizer.decode_token(next_tok) if hasattr(tokenizer, "decode_token") else tokenizer.decode([next_tok])
                             )
                             accumulated_chunks.append(tok_chunk)
+                            now_tok_t = time.perf_counter()
+                            decode_step_ms.append((now_tok_t - prev_tok_t) * 1000.0)
+                            prev_tok_t = now_tok_t
                             yield tok_chunk
 
                             self.draft_audit_records.append({
@@ -2451,17 +2517,19 @@ class UnifiedForwardEngine:
 
             # Replenish multi-token draft queue: Closed-Loop 0.5B (when enabled) or PLD -> EAGLE-14B -> Transition Chain
             # Keep B <= 4 (k_draft <= 3) on fast <= 24-layer profiles; allow k_draft <= 6 on slow 48L closed-loop (90% hit rate).
-            max_seq_draft = 6 if (closed_loop_05b and self.active_layers > 24) else 3
-            if not draft_queue:
+            max_seq_draft = max(0, int(max_draft)) if max_draft is not None else (
+                6 if (closed_loop_05b and self.active_layers > 24) else 3
+            )
+            if max_seq_draft > 0 and not draft_queue:
                 if closed_loop_05b and cl_session is not None:
                     draft_queue = closed_loop_05b_draft(max_draft=max_seq_draft)
                 if not draft_queue:
                     all_tokens = prompt_tokens + generated_token_ids
-                    draft_queue = prompt_lookup_draft(all_tokens, max_draft=3)
-                if not draft_queue and self.eagle_head is not None:
-                    draft_queue = eagle_draft(last_accepted_h_norm, next_tok, max_draft=3)
+                    draft_queue = prompt_lookup_draft(all_tokens, max_draft=max_seq_draft)
+                if not draft_queue and use_eagle_draft and self.eagle_head is not None:
+                    draft_queue = eagle_draft(last_accepted_h_norm, next_tok, max_draft=max_seq_draft)
                 if not draft_queue:
-                    draft_queue = forward_transition_draft(next_tok, max_draft=3)
+                    draft_queue = forward_transition_draft(next_tok, max_draft=max_seq_draft)
 
             using_branch_mode = False
             branch_cands: List[int] = []
@@ -2473,7 +2541,8 @@ class UnifiedForwardEngine:
                 add_05b_tokens_to_middle_layer(draft_tokens)
                 candidate_batch = [next_tok] + draft_tokens
             elif (
-                (not hasattr(self.lib, "unified_forward_layers_avx2"))
+                max_seq_draft > 0
+                and (not hasattr(self.lib, "unified_forward_layers_avx2"))
                 and (max_tokens - generated_count) > 1
                 and (curr_pos + 1) < max_ctx
             ):
@@ -2513,6 +2582,9 @@ class UnifiedForwardEngine:
                     tokenizer.decode_token(next_tok) if hasattr(tokenizer, "decode_token") else tokenizer.decode([next_tok])
                 )
                 accumulated_chunks.append(tok_chunk)
+                now_tok_t = time.perf_counter()
+                decode_step_ms.append((now_tok_t - prev_tok_t) * 1000.0)
+                prev_tok_t = now_tok_t
                 yield tok_chunk
 
                 # Audit verification: Compare draft/branch candidate vs verified token
@@ -2572,7 +2644,7 @@ class UnifiedForwardEngine:
                         "status": "MATCH"
                     })
 
-                if next_tok in EOS_IDS or generated_count >= max_tokens:
+                if ((not ignore_eos) and (next_tok in EOS_IDS)) or generated_count >= max_tokens:
                     break
 
             # Queue maintenance (strict index alignment preventing duplicate emission):
@@ -2584,12 +2656,15 @@ class UnifiedForwardEngine:
                 draft_queue.clear()
 
         if early_exit_bridge is not None and part2_pending_h and part2_start_pos is not None and not kv_dirty_at_end:
+            part2_flush_sizes.append(len(part2_pending_h))
+            t_p2_end = time.perf_counter()
             _flush_part2_batch(part2_pending_h, int(part2_start_pos))
+            part2_s += time.perf_counter() - t_p2_end
             part2_pending_h.clear()
             part2_start_pos = None
 
         # Persist full turn prefix in memory for instant multi-turn KV reuse
-        if not kv_dirty_at_end and curr_pos > len(prompt_tokens) and len(generated_token_ids) >= 1:
+        if use_prefix_cache and not kv_dirty_at_end and curr_pos > len(prompt_tokens) and len(generated_token_ids) >= 1:
             cached_turn_toks = prompt_tokens + generated_token_ids[:-1]
             if len(cached_turn_toks) == curr_pos and curr_pos <= max_ctx:
                 self._mem_prefix_tokens = cached_turn_toks
@@ -2611,6 +2686,31 @@ class UnifiedForwardEngine:
         self.last_early_exit_part2_escalations = early_exit_part2_escalations[0]
         self.last_particle_rows_run = int(self._particle_stats[0].item())
         self.last_particle_rows_total = int(self._particle_stats[1].item())
+        p_tot_safe = max(self.last_particle_rows_total, 1)
+        ee_tot_steps = early_exit_part1_hits[0] + early_exit_part2_escalations[0]
+        self.last_run_telemetry = {
+            "ttft_s": ttft_s,
+            "decode_step_ms": decode_step_ms,
+            "decode_s": sum(decode_step_ms) / 1000.0,
+            "tokens_generated": len(generated_token_ids),
+            "token_ids": list(generated_token_ids),
+            "part1_s": part1_s,
+            "bridge_s": bridge_s,
+            "lm_head_24l_s": lm24_s,
+            "conf_s": conf_s,
+            "part2_s": part2_s,
+            "part2_lm_head_s": lm48_s,
+            "part2_flushes": len(part2_flush_sizes),
+            "part2_avg_batch": (sum(part2_flush_sizes) / len(part2_flush_sizes)) if part2_flush_sizes else 0.0,
+            "part2_max_batch": max(part2_flush_sizes) if part2_flush_sizes else 0,
+            "exit_24l_hits": early_exit_part1_hits[0],
+            "exit_24l_escalations": early_exit_part2_escalations[0],
+            "exit_24l_rate_pct": (early_exit_part1_hits[0] * 100.0 / max(ee_tot_steps, 1)) if ee_tot_steps > 0 else 0.0,
+            "active_c64_pct": (self.last_particle_rows_run * 100.0 / p_tot_safe) if self.last_particle_rows_total > 0 else 100.0,
+            "active_c64_clusters_avg": (self.last_particle_rows_run * 216.0 / p_tot_safe) if self.last_particle_rows_total > 0 else 216.0,
+            "particle_rows_run": self.last_particle_rows_run,
+            "particle_rows_total": self.last_particle_rows_total,
+        }
         self._particle_descs = None
         self.last_branch_hits = branch_hits[0]
         self.last_branch_attempts = branch_attempts[0]
@@ -2635,7 +2735,7 @@ class UnifiedForwardEngine:
         self.last_upfront_unique = len(set(all_stream_tokens_combined))
         self.last_draft_audit = self.draft_audit_records
 
-        if generated_token_ids:
+        if record_usage and generated_token_ids:
             usage_engine.record_14b_tokens(generated_token_ids)
 
     def get_summary(self) -> Dict[str, Any]:
