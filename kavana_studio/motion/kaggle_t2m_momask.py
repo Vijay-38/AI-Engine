@@ -61,14 +61,24 @@ def setup_momask(repo_dir: Path) -> None:
     if not repo_dir.exists():
         run_cmd(["git", "clone", "https://github.com/EricGuo5513/momask-codes.git", str(repo_dir)])
     run_cmd(
-        [sys.executable, "-m", "pip", "install", "-q", "torch", "numpy", "scipy", "einops", "gdown", "clip"],
+        [sys.executable, "-m", "pip", "install", "-q", "torch", "numpy", "scipy", "einops", "ftfy", "regex", "tqdm", "matplotlib"],
         cwd=repo_dir,
     )
-    dl_script = repo_dir / "prepare" / "download_model.sh"
+    run_cmd(
+        [sys.executable, "-m", "pip", "install", "-q", "--upgrade", "--no-cache-dir", "gdown"],
+        cwd=repo_dir,
+    )
+    run_cmd(
+        [sys.executable, "-m", "pip", "install", "-q", "git+https://github.com/openai/CLIP.git"],
+        cwd=repo_dir,
+    )
+    dl_script = repo_dir / "prepare" / "download_models.sh"
     if dl_script.exists():
         run_cmd(["bash", str(dl_script)], cwd=repo_dir)
     else:
-        print(f"[WARN] Could not find {dl_script}; download checkpoints manually per MoMask README.")
+        raise FileNotFoundError(
+            f"Could not find {dl_script}; verify momask-codes clone at {repo_dir}."
+        )
 
 
 def load_prompts_from_episode(episode_path: Path) -> List[Tuple[str, str]]:
