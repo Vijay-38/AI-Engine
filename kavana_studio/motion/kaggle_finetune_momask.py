@@ -45,7 +45,11 @@ from kaggle_t2m_momask import patch_momask_for_modern_env
 def _detect_keys(sample: Dict[str, Any]) -> Tuple[Optional[str], Optional[str]]:
     """Best-effort detection of (motion_key, text_key) in a HF dataset row."""
     motion_candidates = ["motion", "new_joint_vecs", "features", "vecs", "pose", "data", "array"]
-    text_candidates = ["text", "caption", "captions", "description", "descriptions", "prompt"]
+    text_candidates = [
+        "caption_l1", "caption_l2", "caption_l0",
+        "text", "caption", "captions", "description", "descriptions", "prompt",
+    ]
+    skip_text_keys = {"sample_id", "id", "split", "representation", "name", "filename", "path"}
 
     m_key = next((k for k in motion_candidates if k in sample), None)
     if m_key is None:
@@ -59,6 +63,8 @@ def _detect_keys(sample: Dict[str, Any]) -> Tuple[Optional[str], Optional[str]]:
     t_key = next((k for k in text_candidates if k in sample), None)
     if t_key is None:
         for k, v in sample.items():
+            if k in skip_text_keys:
+                continue
             if isinstance(v, str) and len(v) > 3:
                 t_key = k
                 break
@@ -137,17 +143,17 @@ def load_momask_models(repo_dir: Path, device: Any, vq_name: str, trans_name: st
 
     vq_model = RVQVAE(
         vq_opt,
-        dim_width=vq_opt.dim_pose,
-        nb_code=vq_opt.nb_code,
-        code_dim=vq_opt.code_dim,
-        output_emb_width=vq_opt.code_dim,
-        down_t=vq_opt.down_t,
-        stride_t=vq_opt.stride_t,
-        width=vq_opt.width,
-        depth=vq_opt.depth,
-        dilation_growth_rate=vq_opt.dilation_growth_rate,
-        activation=vq_opt.vq_act,
-        norm=vq_opt.vq_norm,
+        vq_opt.dim_pose,
+        vq_opt.nb_code,
+        vq_opt.code_dim,
+        vq_opt.output_emb_width,
+        vq_opt.down_t,
+        vq_opt.stride_t,
+        vq_opt.width,
+        vq_opt.depth,
+        vq_opt.dilation_growth_rate,
+        vq_opt.vq_act,
+        vq_opt.vq_norm,
     )
     vq_ckpt = torch.load(
         repo_dir / "checkpoints" / "t2m" / vq_name / "model" / "net_best_fid.tar",
@@ -219,6 +225,12 @@ def collect_samples(
         cap = _extract_caption(row.get(t_key))
         if arr is None or not cap:
             continue
+        # Resample to MoMask's 20 FPS if dataset stores 30 FPS (like RoMo-HML-263)
+        src_fps = row.get("fps")
+        if isinstance(src_fps, (int, float)) and src_fps > 20.5 and len(arr) >= 8:
+            target_len = max(1, int(round(len(arr) * (20.0 / float(src_fps)))))
+            idx = np.linspace(0, len(arr) - 1, target_len).round().astype(np.int64)
+            arr = arr[idx]
         if len(arr) < 20:
             continue
         # Crop to max_len and align to multiple of 4 (MoMask unit_length=4)
