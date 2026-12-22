@@ -1,0 +1,181 @@
+{
+  "episode_id": "ep01_campus_triangle",
+  "title": "Campus Heartthrob",
+  "initial_stats": {
+    "rohan_jealousy": 35,
+    "ranbir_interest": 15,
+    "confidence": 50
+  },
+  "start_scene": "s1_confront",
+  "scenes": [
+    {
+      "scene_id": "s1_confront",
+      "camera": "two_shot",
+      "beats": [
+        {
+          "speaker": "aanya",
+          "emotion": "shocked",
+          "line": "Rohan! Tum dono yahan kya kar rahe ho?",
+          "motion_clip_id": "confront_angry",
+          "action_prompt": "a person walks forward quickly and gestures angrily while confronting someone",
+          "camera": "closeup_aanya"
+        },
+        {
+          "speaker": "rohan",
+          "emotion": "defensive",
+          "line": "Relax yaar, ise saans lene mein dikkat ho rahi thi. Aur isko problem hoti hai toh main ignore nahi karta.",
+          "motion_clip_id": "turn_away_jealous",
+          "action_prompt": "a person crosses their arms, looks aside angrily, and steps back defensively",
+          "camera": "closeup_rohan",
+          "toast": "Rohan's Attention: Unlocked",
+          "pill": "Rohan's Attention: Unlocked"
+        }
+      ],
+      "choice": {
+        "prompt": "What will you do?",
+        "options": [
+          {
+            "key": "A",
+            "label": "Confront him",
+            "stat_delta": { "confidence": 20, "rohan_jealousy": 10 },
+            "next_scene": "s2_confront_yes"
+          },
+          {
+            "key": "B",
+            "label": "Cry and leave",
+            "stat_delta": { "confidence": -10, "rohan_jealousy": 20 },
+            "next_scene": "s2_cry_leave"
+          }
+        ]
+      }
+    },
+    {
+      "scene_id": "s2_confront_yes",
+      "beats": [
+        {
+          "speaker": "aanya",
+          "emotion": "crying",
+          "line": "Tumhe pata hai tumhari in harkaton se mujhe kitni dikkat hoti hai?",
+          "motion_clip_id": "confront_angry",
+          "action_prompt": "a person gestures passionately while holding back tears",
+          "camera": "closeup_aanya"
+        },
+        {
+          "speaker": "ranbir",
+          "emotion": "shy",
+          "line": "Tum hamesha uske peeche kyun bhaagti ho? Usse farak hi nahi padta tumhe kaisa lagta hai.",
+          "motion_clip_id": "hand_notebook_shy",
+          "action_prompt": "a person steps forward and holds out a notebook politely while nodding",
+          "camera": "closeup_ranbir",
+          "toast": "The campus heartthrob just noticed you.",
+          "meter": { "label": "✨ Ranbir's Interest", "stat": "ranbir_interest", "delta": 25 }
+        }
+      ],
+      "next_scene": "s3_date_ask"
+    },
+    {
+      "scene_id": "s2_cry_leave",
+      "beats": [
+        {
+          "speaker": "aanya",
+          "emotion": "crying",
+          "line": "Chhodo Rohan... mujhe tumse ab koi baat nahi karni.",
+          "motion_clip_id": "cry_and_leave",
+          "action_prompt": "a person covers their face crying, then turns around and walks away sadly",
+          "camera": "two_shot"
+        },
+        {
+          "speaker": "ranbir",
+          "emotion": "gentle",
+          "line": "Ruko! Ye tumhari notebook gir gayi thi. Usse farak nahi padta, par mujhe padta hai.",
+          "motion_clip_id": "hand_notebook_shy",
+          "action_prompt": "a person steps forward warmly offering a notebook",
+          "camera": "closeup_ranbir",
+          "toast": "The campus heartthrob just noticed you.",
+          "meter": { "label": "✨ Ranbir's Interest", "stat": "ranbir_interest", "delta": 30 }
+        }
+      ],
+      "next_scene": "s3_date_ask"
+    },
+    {
+      "scene_id": "s3_date_ask",
+      "beats": [
+        {
+          "speaker": "rohan",
+          "emotion": "jealous",
+          "line": "...",
+          "motion_clip_id": "turn_away_jealous",
+          "action_prompt": "a person glares jealously across the hallway with crossed arms",
+          "camera": "closeup_rohan",
+          "toast": "Jealousy detected.",
+          "meter": { "label": "💚 Rohan's Jealousy", "stat": "rohan_jealousy", "delta": 35 }
+        },
+        {
+          "speaker": "ranbir",
+          "emotion": "happy",
+          "line": "Ek baat poochun? Agar main tumhe date pe le jaana chahun, toh tum chalogi?",
+          "motion_clip_id": "hold_hands_happy",
+          "action_prompt": "a person extends their right hand warmly, smiles, and steps forward",
+          "camera": "closeup_ranbir"
+        }
+      ],
+      "choice": {
+        "prompt": "Ranbir ko kya jawab dogi?",
+        "options": [
+          {
+            "key": "A",
+            "label": "🔥 Haan",
+            "stat_delta": { "ranbir_interest": 35, "rohan_jealousy": 25 },
+            "next_scene": "s4_rohan_stops"
+          },
+          {
+            "key": "B",
+            "label": "👀 Nahi",
+            "stat_delta": { "ranbir_interest": -10, "rohan_jealousy": -10 },
+            "next_scene": "s4_rohan_stops"
+          }
+        ]
+      }
+    },
+    {
+      "scene_id": "s4_rohan_stops",
+      "beats": [
+        {
+          "speaker": "rohan",
+          "emotion": "angry",
+          "line": "Oye ek minute! Tum dono kahan ja rahe ho? She is my girlfriend!",
+          "motion_clip_id": "grab_wrist_stop",
+          "action_prompt": "a person reaches forward urgently with their right hand to stop someone",
+          "camera": "two_shot",
+          "toast": "Silence. Everyone heard that.",
+          "meter": { "label": "💚 Rohan's Jealousy", "stat": "rohan_jealousy", "delta": 15 }
+        },
+        {
+          "speaker": "ranbir",
+          "emotion": "confident",
+          "line": "Toh phir usse girlfriend ki tarah treat bhi kiya kar.",
+          "motion_clip_id": "idle_talk",
+          "action_prompt": "a person stands confidently shifting weight and gesturing calmly while speaking",
+          "camera": "closeup_ranbir"
+        }
+      ],
+      "choice": {
+        "prompt": "Final choice",
+        "options": [
+          {
+            "key": "A",
+            "label": "❤️ Ranbir ke saath jaungi.",
+            "stat_delta": { "ranbir_interest": 25 },
+            "ending": "You chose Ranbir — a fresh start with the campus heartthrob!"
+          },
+          {
+            "key": "B",
+            "label": "❤️ Rohan ko ek chance dungi.",
+            "stat_delta": { "rohan_jealousy": -20, "confidence": 15 },
+            "ending": "You gave Rohan one last chance — he has a lot to prove."
+          }
+        ]
+      }
+    }
+  ]
+}

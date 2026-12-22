@@ -1,0 +1,134 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Kavana Studio — 9:16 Interactive 3D Story Player</title>
+  <link rel="stylesheet" href="./style.css" />
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://unpkg.com/three@0.170.0/build/three.module.js"
+      }
+    }
+  </script>
+</head>
+<body>
+  <div class="studio-shell">
+    <!-- Left side panel (desktop) -->
+    <aside class="side-panel">
+      <div class="brand">
+        <span class="brand-dot"></span>
+        <h1>Kavana Studio</h1>
+      </div>
+      <p class="subtitle">
+        Fixed 3D characters + unlimited <strong>Text-to-Motion</strong> actions (MoMask 22-joint JSON) + branching Hinglish story engine.
+      </p>
+
+      <div class="panel-card">
+        <h3>Live Character Stats</h3>
+        <div id="sidebar-stats" class="stats-list"></div>
+      </div>
+
+      <div class="panel-card">
+        <h3>Active Motion (Model 1)</h3>
+        <div class="meta-row"><span>Clip ID:</span><code id="meta-clip-id">idle_talk</code></div>
+        <div class="meta-row"><span>Source:</span><code id="meta-clip-source">procedural</code></div>
+        <div class="meta-row"><span>Action Prompt:</span></div>
+        <p id="meta-action-prompt" class="prompt-box">—</p>
+        <div class="btn-row">
+          <label class="btn btn-secondary">
+            Load MoMask .JSON
+            <input id="motion-file-input" type="file" accept=".json" hidden />
+          </label>
+          <label class="btn btn-secondary">
+            Load Episode .JSON
+            <input id="episode-file-input" type="file" accept=".json" hidden />
+          </label>
+        </div>
+      </div>
+
+      <div class="panel-card">
+        <h3>Quick Action Test</h3>
+        <p class="small-muted">Preview any motion clip directly on the active speaker:</p>
+        <div class="chip-grid" id="quick-motions"></div>
+      </div>
+    </aside>
+
+    <!-- Main 9:16 Phone Stage -->
+    <main class="stage-wrap">
+      <div class="phone-frame" id="phone-frame">
+        <canvas id="scene-canvas"></canvas>
+
+        <!-- Ambient vignette -->
+        <div class="vignette"></div>
+
+        <!-- Top HUD Controls -->
+        <header class="phone-hud-top">
+          <div class="hud-left">
+            <button id="btn-pause" class="circle-btn" title="Pause / Play">⏸</button>
+            <button id="btn-voice" class="circle-btn" title="Toggle Voice TTS">🔊</button>
+          </div>
+          <div id="stat-pill" class="stat-pill hidden">
+            <span class="pill-dot"></span>
+            <span id="stat-pill-text">Rohan's Attention: Unlocked</span>
+          </div>
+          <button id="btn-restart" class="circle-btn" title="Restart Episode">↻</button>
+        </header>
+
+        <!-- Floating Stat Meter (Kavana style) -->
+        <div id="floating-meter" class="floating-meter hidden">
+          <div class="meter-header">
+            <span id="meter-label">💚 Rohan's Jealousy</span>
+            <span id="meter-value">80/100</span>
+          </div>
+          <div class="meter-track">
+            <div id="meter-fill" class="meter-fill" style="width: 80%"></div>
+          </div>
+        </div>
+
+        <!-- Floating Dramatic Toast -->
+        <div id="toast-banner" class="toast-banner hidden">
+          <span id="toast-text">Jealousy detected.</span>
+        </div>
+
+        <!-- Dialogue & Subtitle Overlay -->
+        <section id="dialogue-box" class="dialogue-box">
+          <div class="speaker-row">
+            <span id="speaker-badge" class="speaker-badge">Aanya</span>
+            <span id="emotion-tag" class="emotion-tag">shocked</span>
+          </div>
+          <p id="dialogue-text" class="dialogue-text">Tap Next to start the episode...</p>
+          <div class="dialogue-actions">
+            <div class="progress-dots" id="progress-dots"></div>
+            <button id="btn-next" class="next-btn">Next →</button>
+          </div>
+        </section>
+
+        <!-- Branching Choice Overlay -->
+        <div id="choice-overlay" class="choice-overlay hidden">
+          <div class="choice-card">
+            <div id="choice-title" class="choice-title">What will you do?</div>
+            <div id="choice-buttons" class="choice-buttons"></div>
+          </div>
+        </div>
+
+        <!-- Ending Overlay -->
+        <div id="end-overlay" class="end-overlay hidden">
+          <div class="end-logo">kavana</div>
+          <p class="end-sub">Episode prototype finished</p>
+          <div id="end-summary" class="end-summary"></div>
+          <button id="btn-replay-end" class="play-now-btn">Play again →</button>
+        </div>
+
+        <!-- Bottom timeline bar -->
+        <div class="timeline-bar">
+          <div id="timeline-fill" class="timeline-fill"></div>
+        </div>
+      </div>
+    </main>
+  </div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
