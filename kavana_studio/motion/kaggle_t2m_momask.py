@@ -57,7 +57,7 @@ def run_cmd(cmd: List[str], cwd: Path | None = None) -> None:
 
 
 def patch_momask_for_modern_env(repo_dir: Path) -> None:
-    """Fix legacy numpy.core.umath_tests and deprecated gdown --fuzzy flag."""
+    """Fix legacy NumPy 2.x removals and deprecated gdown --fuzzy flag."""
     # 1. Remove deprecated --fuzzy from prepare/download_models.sh
     dl_script = repo_dir / "prepare" / "download_models.sh"
     if dl_script.exists():
@@ -66,19 +66,29 @@ def patch_momask_for_modern_env(repo_dir: Path) -> None:
             dl_script.write_text(txt.replace(" --fuzzy", "").replace("--fuzzy ", ""), encoding="utf-8")
             print("[PATCH] Removed deprecated --fuzzy flag from prepare/download_models.sh")
 
-    # 2. Replace removed numpy.core.umath_tests with np.matmul shim
+    # 2. Replace removed numpy.core.umath_tests & deprecated np.* aliases
+    np_aliases = [
+        (r"\bnp\.float\b", "np.float64"),
+        (r"\bnp\.int\b", "np.int64"),
+        (r"\bnp\.bool\b", "np.bool_"),
+        (r"\bnp\.object\b", "object"),
+    ]
     for py_file in repo_dir.rglob("*.py"):
         try:
             src = py_file.read_text(encoding="utf-8")
         except Exception:
             continue
-        if "import numpy.core.umath_tests as ut" in src:
-            patched = src.replace(
+        patched = src
+        if "import numpy.core.umath_tests as ut" in patched:
+            patched = patched.replace(
                 "import numpy.core.umath_tests as ut",
                 "import types as _types; ut = _types.SimpleNamespace(matrix_multiply=np.matmul)",
             )
+        for pattern, repl in np_aliases:
+            patched = re.sub(pattern, repl, patched)
+        if patched != src:
             py_file.write_text(patched, encoding="utf-8")
-            print(f"[PATCH] Replaced numpy.core.umath_tests in {py_file.relative_to(repo_dir)}")
+            print(f"[PATCH] Patched NumPy 2.x compatibility in {py_file.relative_to(repo_dir)}")
 
 
 def setup_momask(repo_dir: Path) -> None:
