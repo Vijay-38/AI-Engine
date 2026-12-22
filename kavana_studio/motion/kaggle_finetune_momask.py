@@ -160,7 +160,10 @@ def load_momask_models(repo_dir: Path, device: Any, vq_name: str, trans_name: st
         map_location="cpu",
         weights_only=False,
     )
-    vq_model.load_state_dict(vq_ckpt["vq_model"])
+    vq_model_key = "vq_model" if "vq_model" in vq_ckpt else "net"
+    if vq_model_key not in vq_ckpt:
+        raise KeyError(f"Could not find VQ weights in checkpoint keys: {list(vq_ckpt.keys())}")
+    vq_model.load_state_dict(vq_ckpt[vq_model_key])
     vq_model.to(device).eval()
     for p in vq_model.parameters():
         p.requires_grad = False
@@ -185,7 +188,10 @@ def load_momask_models(repo_dir: Path, device: Any, vq_name: str, trans_name: st
         map_location="cpu",
         weights_only=False,
     )
-    t2m_transformer.load_state_dict(trans_ckpt["t2m_transformer"], strict=False)
+    trans_model_key = "t2m_transformer" if "t2m_transformer" in trans_ckpt else "net"
+    if trans_model_key not in trans_ckpt:
+        raise KeyError(f"Could not find transformer weights in checkpoint keys: {list(trans_ckpt.keys())}")
+    t2m_transformer.load_state_dict(trans_ckpt[trans_model_key], strict=False)
     t2m_transformer.to(device).train()
 
     meta_dir = repo_dir / "checkpoints" / "t2m" / vq_name / "meta"
