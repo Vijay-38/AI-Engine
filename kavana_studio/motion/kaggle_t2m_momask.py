@@ -56,8 +56,33 @@ def run_cmd(cmd: List[str], cwd: Path | None = None) -> None:
     subprocess.run(cmd, cwd=str(cwd) if cwd else None, check=True)
 
 
+def patch_momask_for_modern_env(repo_dir: Path) -> None:
+    """Fix legacy numpy.core.umath_tests and deprecated gdown --fuzzy flag."""
+    # 1. Remove deprecated --fuzzy from prepare/download_models.sh
+    dl_script = repo_dir / "prepare" / "download_models.sh"
+    if dl_script.exists():
+        txt = dl_script.read_text(encoding="utf-8")
+        if "--fuzzy" in txt:
+            dl_script.write_text(txt.replace(" --fuzzy", "").replace("--fuzzy ", ""), encoding="utf-8")
+            print("[PATCH] Removed deprecated --fuzzy flag from prepare/download_models.sh")
+
+    # 2. Replace removed numpy.core.umath_tests with np.matmul shim
+    for py_file in repo_dir.rglob("*.py"):
+        try:
+            src = py_file.read_text(encoding="utf-8")
+        except Exception:
+            continue
+        if "import numpy.core.umath_tests as ut" in src:
+            patched = src.replace(
+                "import numpy.core.umath_tests as ut",
+                "import types as _types; ut = _types.SimpleNamespace(matrix_multiply=np.matmul)",
+            )
+            py_file.write_text(patched, encoding="utf-8")
+            print(f"[PATCH] Replaced numpy.core.umath_tests in {py_file.relative_to(repo_dir)}")
+
+
 def setup_momask(repo_dir: Path) -> None:
-    """Clone MoMask and download pretrained HumanML3D weights (~700 MB)."""
+    """Clone MoMask, patch for NumPy 2.x/gdown, and download HumanML3D weights."""
     if not repo_dir.exists():
         run_cmd(["git", "clone", "https://github.com/EricGuo5513/momask-codes.git", str(repo_dir)])
     run_cmd(
@@ -72,13 +97,19 @@ def setup_momask(repo_dir: Path) -> None:
         [sys.executable, "-m", "pip", "install", "-q", "git+https://github.com/openai/CLIP.git"],
         cwd=repo_dir,
     )
+    patch_momask_for_modern_env(repo_dir)
     dl_script = repo_dir / "prepare" / "download_models.sh"
-    if dl_script.exists():
-        run_cmd(["bash", str(dl_script)], cwd=repo_dir)
-    else:
+    if not dl_script.exists():
         raise FileNotFoundError(
             f"Could not find {dl_script}; verify momask-codes clone at {repo_dir}."
         )
+    run_cmd(["bash", str(dl_script)], cwd=repo_dir)
+    t2m_dir = repo_dir / "checkpoints" / "t2m"
+    if not t2m_dir.exists() or not any(t2m_dir.iterdir()):
+        raise RuntimeError(
+            f"MoMask checkpoints missing in {t2m_dir}. Check gdown output above."
+        )
+    print(f"[OK] Verified MoMask checkpoints in {t2m_dir}")
 
 
 def load_prompts_from_episode(episode_path: Path) -> List[Tuple[str, str]]:
@@ -118,6 +149,7 @@ def generate_with_momask(
     repeat_times: int = 1,
 ) -> List[MotionClip]:
     """Run MoMask gen_t2m.py and export Kavana .json + .bvh clips."""
+    patch_momask_for_modern_env(repo_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     caption_file = out_dir / "_momask_captions.txt"
     caption_lines = [
