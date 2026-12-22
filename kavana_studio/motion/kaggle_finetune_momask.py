@@ -343,7 +343,8 @@ def main() -> None:
             epoch_losses.append(float(ce_loss.item()))
             step += 1
             if step % 20 == 0:
-                print(f"  [Epoch {epoch}/{args.epochs} | Step {step}] loss={ce_loss.item():.4f} acc={float(acc):.3f}")
+                acc_val = float(acc.detach().float().mean().item()) if hasattr(acc, "detach") else float(acc)
+                print(f"  [Epoch {epoch}/{args.epochs} | Step {step}] loss={ce_loss.item():.4f} acc={acc_val:.3f}")
 
         avg_loss = float(np.mean(epoch_losses)) if epoch_losses else 0.0
         print(f"[EPOCH {epoch}/{args.epochs}] avg_loss={avg_loss:.4f}")
