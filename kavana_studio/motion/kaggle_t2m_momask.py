@@ -174,7 +174,7 @@ def generate_with_momask(
     ]
     caption_file.write_text("\n".join(caption_lines) + "\n", encoding="utf-8")
 
-    exp_name = "kavana_momask_run"
+    exp_name = f"kavana_{slugify(out_dir.name, 20)}"
     run_cmd(
         [
             sys.executable,
@@ -191,16 +191,18 @@ def generate_with_momask(
     gen_root = repo_dir / "generation" / exp_name / "joints"
     clips: List[MotionClip] = []
     for idx, (clip_id, prompt) in enumerate(prompts):
-        # MoMask saves joint arrays under generation/<ext>/joints/sample{i}_repeat{r}.npy
-        candidates = sorted(gen_root.glob(f"sample{idx}_repeat*.npy"))
+        # MoMask saves under generation/<ext>/joints/<k>/sample<k>_repeat<r>_len<L>[_ik].npy
+        candidates = sorted(gen_root.rglob(f"sample{idx}_repeat*_ik.npy")) or sorted(
+            gen_root.rglob(f"sample{idx}_repeat*.npy")
+        )
         if not candidates:
-            print(f"[WARN] Missing MoMask output for [{clip_id}]: {prompt}")
+            print(f"[WARN] Missing MoMask output for [{clip_id}] under {gen_root}")
             continue
         clip = npy_to_motion_clip(clip_id, prompt, candidates[0], fps=fps, source="momask")
         clip.save_json(out_dir / f"{clip_id}.json")
         clip.save_bvh(out_dir / f"{clip_id}.bvh")
         clips.append(clip)
-        print(f"[OK] Saved {clip_id}.json & {clip_id}.bvh ({len(clip.frames)} frames)")
+        print(f"[OK] Saved {clip_id}.json & {clip_id}.bvh ({len(clip.frames)} frames) from {candidates[0].name}")
 
     if clips:
         save_manifest(clips, out_dir / "manifest.json")
