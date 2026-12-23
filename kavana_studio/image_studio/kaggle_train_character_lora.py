@@ -123,9 +123,26 @@ def _load_image_caption_pairs(data_dir: Path, trigger: str, resolution: int):
 
 
 def mode_train(args: argparse.Namespace) -> None:
+    import sys
     import torch
     import torch.nn.functional as F
     from diffusers import AutoencoderKL, DDPMScheduler, UNet2DConditionModel
+
+    # Guard against Kaggle's incompatible preinstalled torchao==0.10.0 breaking peft
+    try:
+        import torchao  # noqa: F401
+        if tuple(int(x) for x in torchao.__version__.split(".")[:2] if x.isdigit()) < (0, 16):
+            sys.modules["torchao"] = None
+            import importlib.util
+            _orig_find_spec = importlib.util.find_spec
+            def _patched_find_spec(name, *a, **kw):
+                if name == "torchao" or name.startswith("torchao."):
+                    return None
+                return _orig_find_spec(name, *a, **kw)
+            importlib.util.find_spec = _patched_find_spec
+    except Exception:
+        pass
+
     from peft import LoraConfig, get_peft_model
     from transformers import AutoTokenizer, CLIPTextModel, CLIPTextModelWithProjection
 
