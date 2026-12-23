@@ -39,67 +39,81 @@ import random
 from pathlib import Path
 from typing import List
 
+NEGATIVE_PROMPT = (
+    "blurry, soft focus, stretched face, elongated nose, deformed, double eyebrows, "
+    "bad anatomy, cross-eyed, photorealistic, creepy, ugly, lowres, watermark, text, logo"
+)
+
 EMOTION_SHOTS = [
-    ("happy", "close-up of {tok}, smiling warmly, soft golden hour sunlight, blurred college hallway"),
-    ("angry", "close-up of {tok}, angry furrowed brows, jaw clenched, tense hallway background"),
-    ("shocked", "close-up of {tok}, wide shocked eyes, mouth open in disbelief, warm indoor light"),
-    ("crying", "close-up of {tok}, sad heartbroken expression with glistening tears, soft bokeh"),
+    ("happy", "medium close-up of {tok}, smiling warmly, bright expressive eyes, golden hour sunlit college hallway"),
+    ("angry", "medium close-up of {tok}, angry furrowed brows, sharp glare, jaw clenched, dramatic hallway lighting"),
+    ("shocked", "medium close-up of {tok}, wide shocked eyes, eyebrows raised, mouth open in disbelief, warm indoor light"),
+    ("crying", "medium close-up of {tok}, sad heartbroken expression with glistening tears, soft bokeh background"),
 ]
+
+
+def _make_pipe(base_model: str):
+    import torch
+    from diffusers import AutoPipelineForText2Image
+
+    kwargs = {"torch_dtype": torch.float16, "variant": "fp16", "use_safetensors": True}
+    try:
+        pipe = AutoPipelineForText2Image.from_pretrained(base_model, **kwargs).to("cuda")
+    except Exception:
+        kwargs.pop("variant", None)
+        pipe = AutoPipelineForText2Image.from_pretrained(base_model, **kwargs).to("cuda")
+    pipe.enable_attention_slicing()
+    return pipe
 
 
 def mode_bootstrap(args: argparse.Namespace) -> None:
     import torch
-    from diffusers import AutoPipelineForText2Image
 
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
-    pipe = AutoPipelineForText2Image.from_pretrained(
-        args.base_model,
-        torch_dtype=torch.float16,
-        variant="fp16",
-    ).to("cuda")
+    pipe = _make_pipe(args.base_model)
+    is_turbo = "turbo" in args.base_model.lower()
 
     base_prompt = args.prompt.strip()
     if args.character not in base_prompt:
         base_prompt = f"{args.character}, {base_prompt}"
 
     angles = [
-        "front close-up portrait, neutral soft smile",
-        "three-quarter view portrait, gentle smile",
-        "slight side angle, calm thoughtful gaze",
-        "close-up looking slightly left, warm lighting",
-        "close-up looking slightly right, soft bokeh",
-        "medium shot standing in sunlit corridor",
+        "front medium close-up portrait, gentle confident smile",
+        "three-quarter view medium portrait, warm smile",
+        "slight left angle medium portrait, calm thoughtful look",
+        "slight right angle medium portrait, soft friendly gaze",
+        "front medium portrait, neutral relaxed expression",
+        "waist-up shot in sunlit college corridor, soft bokeh",
     ]
     for i in range(args.num_images):
-        seed = 1000 + i * 37
+        seed = args.seed + i * 7
         gen = torch.Generator(device="cuda").manual_seed(seed)
         prompt = f"{base_prompt}, {angles[i % len(angles)]}"
         img = pipe(
             prompt=prompt,
-            width=576,
-            height=1024,
-            num_inference_steps=4 if "turbo" in args.base_model.lower() else 25,
-            guidance_scale=0.0 if "turbo" in args.base_model.lower() else 7.0,
+            negative_prompt=None if is_turbo else NEGATIVE_PROMPT,
+            width=args.width,
+            height=args.height,
+            num_inference_steps=4 if is_turbo else args.infer_steps,
+            guidance_scale=0.0 if is_turbo else args.guidance_scale,
             generator=gen,
         ).images[0]
         img_path = out_dir / f"{args.character}_{i:02d}.png"
         img.save(img_path)
         cap_path = out_dir / f"{args.character}_{i:02d}.txt"
         cap_path.write_text(prompt, encoding="utf-8")
-        print(f"[BOOTSTRAP] Saved {img_path.name}")
+        print(f"[BOOTSTRAP] Saved {img_path.name} ({args.width}x{args.height}, seed={seed})")
 
     del pipe
     torch.cuda.empty_cache()
 
 
-def _load_image_caption_pairs(data_dir: Path, trigger: str, resolution: int):
-    from PIL import Image
+def _load_image_caption_pairs(data_dir: Path, trigger: str, width: int, height: int):
+    from PIL import Image, ImageOps
     from torchvision import transforms
 
     tfm = transforms.Compose([
-        transforms.Resize(resolution, interpolation=transforms.InterpolationMode.BILINEAR),
-        transforms.CenterCrop(resolution),
         transforms.ToTensor(),
         transforms.Normalize([0.5], [0.5]),
     ])
@@ -111,6 +125,8 @@ def _load_image_caption_pairs(data_dir: Path, trigger: str, resolution: int):
     pairs = []
     for img_path in files:
         img = Image.open(img_path).convert("RGB")
+        # Preserve portrait aspect ratio without stretching or squashing faces
+        img = ImageOps.fit(img, (width, height), method=Image.Resampling.LANCZOS)
         cap_file = img_path.with_suffix(".txt")
         if cap_file.exists():
             cap = cap_file.read_text(encoding="utf-8").strip()
@@ -159,8 +175,8 @@ def mode_train(args: argparse.Namespace) -> None:
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    pairs = _load_image_caption_pairs(data_dir, args.character, args.resolution)
-    print(f"[INFO] Loaded {len(pairs)} training image(s) for '{args.character}' @ {args.resolution}px")
+    pairs = _load_image_caption_pairs(data_dir, args.character, args.width, args.height)
+    print(f"[INFO] Loaded {len(pairs)} training image(s) for '{args.character}' @ {args.width}x{args.height}")
 
     # Load frozen encoders + VAE
     tokenizer_1 = AutoTokenizer.from_pretrained(args.base_model, subfolder="tokenizer")
@@ -195,7 +211,7 @@ def mode_train(args: argparse.Namespace) -> None:
     print("[INFO] Precomputing latents & CLIP text embeddings...")
     cached = []
     add_time_ids = torch.tensor(
-        [[args.resolution, args.resolution, 0, 0, args.resolution, args.resolution]],
+        [[args.height, args.width, 0, 0, args.height, args.width]],
         device=device,
         dtype=weight_dtype,
     )
@@ -227,6 +243,7 @@ def mode_train(args: argparse.Namespace) -> None:
 
     unet.train()
     losses: List[float] = []
+    alphas_cumprod = noise_scheduler.alphas_cumprod.to(device)
     for step in range(1, args.steps + 1):
         lat_cpu, pe_cpu, pool_cpu = random.choice(cached)
         latents = lat_cpu.to(device)
@@ -239,17 +256,22 @@ def mode_train(args: argparse.Namespace) -> None:
 
         added_cond = {"text_embeds": pooled_embeds, "time_ids": add_time_ids}
         pred = unet(noisy_latents, t, encoder_hidden_states=prompt_embeds, added_cond_kwargs=added_cond).sample
-        loss = F.mse_loss(pred.float(), noise.float(), reduction="mean")
+        # Min-SNR weighting (gamma=5.0) improves sharpness & stabilizes emotion fidelity
+        raw_loss = F.mse_loss(pred.float(), noise.float(), reduction="mean")
+        alpha = alphas_cumprod[t].float()
+        snr = alpha / (1.0 - alpha).clamp(min=1e-6)
+        snr_weight = (torch.minimum(snr, torch.full_like(snr, 5.0)) / snr.clamp(min=1e-6)).mean()
+        loss = raw_loss * snr_weight
 
         optimizer.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(trainable_params, 1.0)
         optimizer.step()
 
-        losses.append(float(loss.item()))
+        losses.append(float(raw_loss.item()))
         if step % 25 == 0 or step == 1 or step == args.steps:
             avg = sum(losses[-25:]) / len(losses[-25:])
-            print(f"  [Step {step:03d}/{args.steps}] loss={loss.item():.4f} (avg25={avg:.4f})")
+            print(f"  [Step {step:03d}/{args.steps}] mse={raw_loss.item():.4f} (avg25={avg:.4f})")
 
     # Save PEFT LoRA adapter cleanly
     unet.save_pretrained(str(out_dir))
@@ -259,33 +281,30 @@ def mode_train(args: argparse.Namespace) -> None:
 
 def mode_test(args: argparse.Namespace) -> None:
     import torch
-    from diffusers import AutoPipelineForText2Image
     _bypass_incompatible_torchao()
     from peft import PeftModel
 
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
-    pipe = AutoPipelineForText2Image.from_pretrained(
-        args.base_model,
-        torch_dtype=torch.float16,
-        variant="fp16",
-    ).to("cuda")
+    pipe = _make_pipe(args.base_model)
     pipe.unet = PeftModel.from_pretrained(pipe.unet, args.lora_dir)
+    is_turbo = "turbo" in args.base_model.lower()
 
     for emo, tmpl in EMOTION_SHOTS:
-        prompt = f"Pixar Disney 3D animated style, {tmpl.format(tok=args.character)}"
-        gen = torch.Generator(device="cuda").manual_seed(777)
+        prompt = f"Pixar Disney 3D animated movie still, {tmpl.format(tok=args.character)}"
+        gen = torch.Generator(device="cuda").manual_seed(args.seed)
         img = pipe(
             prompt=prompt,
-            width=576,
-            height=1024,
-            num_inference_steps=4 if "turbo" in args.base_model.lower() else 25,
-            guidance_scale=0.0 if "turbo" in args.base_model.lower() else 7.0,
+            negative_prompt=None if is_turbo else NEGATIVE_PROMPT,
+            width=args.width,
+            height=args.height,
+            num_inference_steps=4 if is_turbo else args.infer_steps,
+            guidance_scale=0.0 if is_turbo else args.guidance_scale,
             generator=gen,
         ).images[0]
         p = out_dir / f"{args.character}_{emo}.png"
         img.save(p)
-        print(f"[TEST] Saved {p.name} | prompt='{prompt}'")
+        print(f"[TEST] Saved {p.name} ({args.width}x{args.height}) | prompt='{prompt}'")
 
     del pipe
     torch.cuda.empty_cache()
@@ -294,16 +313,20 @@ def mode_test(args: argparse.Namespace) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Kavana SDXL Character LoRA Studio")
     parser.add_argument("--mode", choices=["bootstrap", "train", "test"], required=True)
-    parser.add_argument("--base-model", type=str, default="stabilityai/sdxl-turbo")
+    parser.add_argument("--base-model", type=str, default="stabilityai/stable-diffusion-xl-base-1.0")
     parser.add_argument("--character", type=str, default="ranbir_kavana")
     parser.add_argument("--prompt", type=str, default="")
     parser.add_argument("--data-dir", type=str, default="")
     parser.add_argument("--lora-dir", type=str, default="")
     parser.add_argument("--out", type=str, required=True)
     parser.add_argument("--num-images", type=int, default=12)
-    parser.add_argument("--resolution", type=int, default=512)
+    parser.add_argument("--width", type=int, default=512)
+    parser.add_argument("--height", type=int, default=896)
+    parser.add_argument("--infer-steps", type=int, default=28)
+    parser.add_argument("--guidance-scale", type=float, default=7.0)
+    parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--rank", type=int, default=16)
-    parser.add_argument("--steps", type=int, default=300)
+    parser.add_argument("--steps", type=int, default=400)
     parser.add_argument("--lr", type=float, default=1e-4)
     args = parser.parse_args()
 
