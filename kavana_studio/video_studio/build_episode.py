@@ -33,6 +33,28 @@ from pathlib import Path
 from typing import Any, Dict, List
 
 
+NEGATIVE_PROMPT = (
+    "blurry, soft focus, stretched face, elongated nose, deformed, double eyebrows, "
+    "bad anatomy, cross-eyed, photorealistic, creepy, ugly, lowres, watermark, text, logo"
+)
+
+# Lower IP-Adapter scale on intense emotions so brows/mouth/eyes act freely
+# while preserving the character's exact face, hair, and outfit.
+EMOTION_IP_SCALE = {
+    "angry": 0.48,
+    "jealous": 0.48,
+    "crying": 0.48,
+    "shocked": 0.48,
+    "defensive": 0.50,
+    "sad": 0.52,
+    "shy": 0.58,
+    "gentle": 0.60,
+    "happy": 0.62,
+    "confident": 0.60,
+    "neutral": 0.62,
+}
+
+
 def iter_beats(episode: Dict[str, Any]):
     for scene in episode.get("scenes", []):
         for beat in scene.get("beats", []):
@@ -40,12 +62,18 @@ def iter_beats(episode: Dict[str, Any]):
 
 
 def full_image_prompt(episode: Dict[str, Any], beat: Dict[str, Any]) -> str:
-    style = episode.get("style_prefix", "")
+    """Short <77-token prompt putting Pixar style + emotion + shot FIRST."""
     speaker = beat.get("speaker", "")
+    emotion = beat.get("emotion", "neutral")
     char = episode.get("characters", {}).get(speaker, {})
-    appearance = char.get("appearance", "")
-    shot = beat.get("image_prompt", "")
-    return ", ".join(p for p in [style, appearance, shot] if p)
+    shot = beat.get("image_prompt", "").strip()
+    # Keep concise so CLIP never truncates the emotion or framing
+    short_appearance = (char.get("appearance", "") or "").split(",")[:3]
+    app_str = ", ".join(p.strip() for p in short_appearance if p.strip())
+    return (
+        f"Pixar Disney 3D animated movie still, {emotion} expression, "
+        f"{shot}, {app_str}, golden hour college hallway bokeh"
+    )
 
 
 def stage_plan(episode: Dict[str, Any], out_dir: Path) -> None:
@@ -127,39 +155,97 @@ def stage_audio(episode: Dict[str, Any], out_dir: Path, provider: str) -> None:
 
 
 def stage_keyframes_sdxl(episode: Dict[str, Any], out_dir: Path) -> None:
-    """Generate 9:16 Pixar-style keyframes using SDXL (fits on a single Kaggle T4)."""
+    """Generate consistent 9:16 Pixar-3D keyframes with SDXL-Base-1.0 + IP-Adapter.
+
+    - Uses locked hero portraits per character (`image_studio/refs/<char>_hero.png`
+      or `out_dir/refs/<char>_hero.png`), auto-generating a neutral hero once if missing.
+    - Tunes `ip_adapter_scale` per emotion so angry/crying/shocked shots act freely
+      while keeping the exact same face, hair, and outfit.
+    """
     import torch
     from diffusers import AutoPipelineForText2Image
+    from PIL import Image
 
     kf_dir = out_dir / "keyframes"
     kf_dir.mkdir(parents=True, exist_ok=True)
+    refs_dir = out_dir / "refs"
+    refs_dir.mkdir(parents=True, exist_ok=True)
+    repo_refs_dir = Path(__file__).resolve().parent.parent / "image_studio" / "refs"
 
+    base_model = "stabilityai/stable-diffusion-xl-base-1.0"
     pipe = AutoPipelineForText2Image.from_pretrained(
-        "stabilityai/sdxl-turbo",
+        base_model,
         torch_dtype=torch.float16,
         variant="fp16",
+        use_safetensors=True,
     ).to("cuda")
 
-    w, h = episode.get("resolution", [720, 1280])
-    # SDXL-friendly portrait dims divisible by 8
-    gen_w, gen_h = (576, 1024) if w <= 720 else (w, h)
+    gen_w, gen_h = 512, 896
+    chars = episode.get("characters", {})
 
-    for _, beat in iter_beats(episode):
+    # Step A: Ensure every character has ONE neutral hero portrait
+    hero_images: Dict[str, Image.Image] = {}
+    for cid_char, cinfo in chars.items():
+        local_ref = refs_dir / f"{cid_char}_hero.png"
+        repo_ref = repo_refs_dir / f"{cid_char}_hero.png"
+        if local_ref.exists():
+            hero_images[cid_char] = Image.open(local_ref).convert("RGB")
+            print(f"[REF] Using {local_ref}")
+        elif repo_ref.exists():
+            hero_images[cid_char] = Image.open(repo_ref).convert("RGB")
+            hero_images[cid_char].save(local_ref)
+            print(f"[REF] Loaded bundled repo hero {repo_ref.name}")
+        else:
+            hero_prompt = (
+                f"Pixar Disney 3D animated movie still, neutral calm expression, "
+                f"medium close-up portrait of {cinfo.get('appearance', cid_char)}, "
+                f"golden hour sunlit college hallway, crisp eyes, soft bokeh"
+            )
+            gen = torch.Generator(device="cuda").manual_seed(42)
+            img = pipe(
+                prompt=hero_prompt,
+                negative_prompt=NEGATIVE_PROMPT,
+                width=gen_w,
+                height=gen_h,
+                num_inference_steps=28,
+                guidance_scale=7.0,
+                generator=gen,
+            ).images[0]
+            img.save(local_ref)
+            hero_images[cid_char] = img
+            print(f"[REF] Generated new neutral hero -> {local_ref.name}")
+
+    # Step B: Load IP-Adapter ONCE (do NOT enable attention slicing!)
+    print("[IP-ADAPTER] Loading h94/IP-Adapter (ip-adapter_sdxl.bin)...")
+    pipe.load_ip_adapter(
+        "h94/IP-Adapter",
+        subfolder="sdxl_models",
+        weight_name="ip-adapter_sdxl.bin",
+    )
+
+    # Step C: Generate every episode beat locked to its speaker's hero portrait
+    for idx, (_, beat) in enumerate(iter_beats(episode)):
         cid = beat["clip_id"]
         out_path = kf_dir / f"{cid}.png"
-        if out_path.exists():
-            print(f"[KF] Skipping existing {out_path.name}")
-            continue
+        speaker = beat.get("speaker", "aanya")
+        emotion = beat.get("emotion", "neutral")
+        ip_scale = EMOTION_IP_SCALE.get(emotion, 0.55)
         prompt = full_image_prompt(episode, beat)
+
+        pipe.set_ip_adapter_scale(ip_scale)
+        gen = torch.Generator(device="cuda").manual_seed(100 + idx * 13)
         img = pipe(
             prompt=prompt,
+            negative_prompt=NEGATIVE_PROMPT,
+            ip_adapter_image=hero_images[speaker],
             width=gen_w,
             height=gen_h,
-            num_inference_steps=4,
-            guidance_scale=0.0,
+            num_inference_steps=28,
+            guidance_scale=7.0,
+            generator=gen,
         ).images[0]
         img.save(out_path)
-        print(f"[KF] Saved {out_path.name}")
+        print(f"[KF] Saved {out_path.name} | {speaker}/{emotion} (ip_scale={ip_scale})")
 
     del pipe
     torch.cuda.empty_cache()
