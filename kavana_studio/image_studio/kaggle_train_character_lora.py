@@ -62,7 +62,8 @@ def _make_pipe(base_model: str):
     except Exception:
         kwargs.pop("variant", None)
         pipe = AutoPipelineForText2Image.from_pretrained(base_model, **kwargs).to("cuda")
-    pipe.enable_attention_slicing()
+    # Note: do NOT call enable_attention_slicing() — it installs SlicedAttnProcessor
+    # which breaks pipe.load_ip_adapter() in diffusers. SDPA handles T4 VRAM natively.
     return pipe
 
 
