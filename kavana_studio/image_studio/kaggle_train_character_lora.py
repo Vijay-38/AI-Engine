@@ -66,45 +66,90 @@ def _make_pipe(base_model: str):
     return pipe
 
 
+def _save_contact_sheet(image_paths: List[Path], out_path: Path, cols: int = 4) -> None:
+    from PIL import Image
+
+    if not image_paths:
+        return
+    thumbs = [Image.open(p).convert("RGB").resize((240, 420), Image.Resampling.LANCZOS) for p in image_paths]
+    rows = (len(thumbs) + cols - 1) // cols
+    sheet = Image.new("RGB", (cols * 240, rows * 420), (18, 14, 22))
+    for idx, im in enumerate(thumbs):
+        r, c = divmod(idx, cols)
+        sheet.paste(im, (c * 240, r * 420))
+    sheet.save(out_path)
+    print(f"[OK] Saved contact sheet -> {out_path}")
+
+
 def mode_bootstrap(args: argparse.Namespace) -> None:
     import torch
+    from PIL import Image
 
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
     pipe = _make_pipe(args.base_model)
     is_turbo = "turbo" in args.base_model.lower()
 
+    hero_img = None
+    if args.hero_image:
+        hero_path = Path(args.hero_image)
+        if not hero_path.exists():
+            raise FileNotFoundError(f"Hero image not found: {hero_path}")
+        hero_img = Image.open(hero_path).convert("RGB")
+        print(f"[IP-ADAPTER] Loading h94/IP-Adapter (ip-adapter_sdxl.bin) for {hero_path.name}...")
+        pipe.load_ip_adapter(
+            "h94/IP-Adapter",
+            subfolder="sdxl_models",
+            weight_name="ip-adapter_sdxl.bin",
+        )
+        pipe.set_ip_adapter_scale(args.ip_scale)
+        print(f"[IP-ADAPTER] Locked to hero image with scale={args.ip_scale}")
+
     base_prompt = args.prompt.strip()
     if args.character not in base_prompt:
         base_prompt = f"{args.character}, {base_prompt}"
 
-    angles = [
+    variations = [
         "front medium close-up portrait, gentle confident smile",
-        "three-quarter view medium portrait, warm smile",
-        "slight left angle medium portrait, calm thoughtful look",
-        "slight right angle medium portrait, soft friendly gaze",
-        "front medium portrait, neutral relaxed expression",
-        "waist-up shot in sunlit college corridor, soft bokeh",
+        "three-quarter left view, warm friendly smile",
+        "three-quarter right view, calm thoughtful gaze",
+        "front medium close-up, happy laughing expression",
+        "front medium close-up, angry furrowed brows, jaw clenched",
+        "front medium close-up, shocked wide eyes, mouth slightly open",
+        "front medium close-up, sad heartbroken expression with soft tears",
+        "front medium close-up, jealous intense glare, looking aside",
+        "front medium close-up, shy bashful smile, eyes looking slightly down",
+        "waist-up shot standing in warm sunlit college hallway",
+        "medium portrait, serious calm protective expression",
+        "medium close-up, warm golden rim lighting, soft bokeh",
     ]
+
+    saved_paths: List[Path] = []
     for i in range(args.num_images):
         seed = args.seed + i * 7
         gen = torch.Generator(device="cuda").manual_seed(seed)
-        prompt = f"{base_prompt}, {angles[i % len(angles)]}"
-        img = pipe(
-            prompt=prompt,
-            negative_prompt=None if is_turbo else NEGATIVE_PROMPT,
-            width=args.width,
-            height=args.height,
-            num_inference_steps=4 if is_turbo else args.infer_steps,
-            guidance_scale=0.0 if is_turbo else args.guidance_scale,
-            generator=gen,
-        ).images[0]
+        prompt = f"{base_prompt}, {variations[i % len(variations)]}"
+        call_kwargs = {
+            "prompt": prompt,
+            "negative_prompt": None if is_turbo else NEGATIVE_PROMPT,
+            "width": args.width,
+            "height": args.height,
+            "num_inference_steps": 4 if is_turbo else args.infer_steps,
+            "guidance_scale": 0.0 if is_turbo else args.guidance_scale,
+            "generator": gen,
+        }
+        if hero_img is not None:
+            call_kwargs["ip_adapter_image"] = hero_img
+        img = pipe(**call_kwargs).images[0]
         img_path = out_dir / f"{args.character}_{i:02d}.png"
         img.save(img_path)
         cap_path = out_dir / f"{args.character}_{i:02d}.txt"
         cap_path.write_text(prompt, encoding="utf-8")
-        print(f"[BOOTSTRAP] Saved {img_path.name} ({args.width}x{args.height}, seed={seed})")
+        saved_paths.append(img_path)
+        tag = "IP-LOCKED" if hero_img is not None else "BOOTSTRAP"
+        print(f"[{tag}] Saved {img_path.name} ({args.width}x{args.height}, seed={seed})")
 
+    _save_contact_sheet(saved_paths, out_dir / "_contact_sheet.png", cols=4)
     del pipe
     torch.cuda.empty_cache()
 
@@ -325,6 +370,8 @@ def main() -> None:
     parser.add_argument("--infer-steps", type=int, default=28)
     parser.add_argument("--guidance-scale", type=float, default=7.0)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--hero-image", type=str, default="", help="Single hero portrait for IP-Adapter face-locked bootstrap")
+    parser.add_argument("--ip-scale", type=float, default=0.65, help="IP-Adapter identity lock strength (0.5-0.8)")
     parser.add_argument("--rank", type=int, default=16)
     parser.add_argument("--steps", type=int, default=400)
     parser.add_argument("--lr", type=float, default=1e-4)
