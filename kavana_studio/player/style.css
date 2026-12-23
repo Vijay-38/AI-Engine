@@ -225,6 +225,17 @@ body {
   display: block;
 }
 
+.clip-video {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  z-index: 2;
+  background: #0d0a10;
+  transition: opacity 0.28s ease;
+}
+
 .vignette {
   pointer-events: none;
   position: absolute;

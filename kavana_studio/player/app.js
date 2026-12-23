@@ -86,6 +86,9 @@ const QUICK_CLIPS = [
   "turn_away_jealous",
   "hold_hands_happy",
   "grab_wrist_stop",
+  "dramatic_stop",
+  "shy_wave",
+  "angry_point",
 ];
 
 // Camera presets (9:16 portrait framing)
@@ -529,6 +532,60 @@ function updateMotionInspector(clipId, promptText) {
   });
 }
 
+const preloadedVideos = new Set();
+
+function preloadVideo(url) {
+  if (!url || preloadedVideos.has(url)) return;
+  preloadedVideos.add(url);
+  const v = document.createElement("video");
+  v.preload = "auto";
+  v.src = url;
+}
+
+function preloadUpcoming() {
+  if (!currentScene || !episode) return;
+  const nextBeatObj = currentScene.beats[beatIdx + 1];
+  if (nextBeatObj?.video_url) preloadVideo(nextBeatObj.video_url);
+  const nextIds = [];
+  if (currentScene.next_scene) nextIds.push(currentScene.next_scene);
+  if (currentScene.choice?.options) {
+    for (const opt of currentScene.choice.options) {
+      if (opt.next_scene) nextIds.push(opt.next_scene);
+    }
+  }
+  for (const sid of nextIds) {
+    const sc = episode.scenes.find((s) => s.scene_id === sid);
+    if (sc?.beats?.[0]?.video_url) preloadVideo(sc.beats[0].video_url);
+  }
+}
+
+function playBeatVideoOrFallback(beat) {
+  const vid = el("clip-video");
+  if (!vid) return false;
+  if (!beat.video_url) {
+    vid.pause();
+    vid.classList.add("hidden");
+    return false;
+  }
+  if ("speechSynthesis" in window) window.speechSynthesis.cancel();
+  vid.onerror = () => {
+    vid.classList.add("hidden");
+    speakLine(beat.line);
+  };
+  vid.oncanplay = () => {
+    vid.classList.remove("hidden");
+  };
+  vid.muted = !voiceEnabled;
+  vid.src = beat.video_url;
+  vid.currentTime = 0;
+  vid.play().catch(() => {
+    // Autoplay blocked or file missing — stay on 3D fallback cleanly
+    vid.classList.add("hidden");
+    speakLine(beat.line);
+  });
+  return true;
+}
+
 function applyBeat(beat) {
   activeSpeaker = beat.speaker || "aanya";
   for (const [id, rig] of Object.entries(characters)) {
@@ -551,7 +608,7 @@ function applyBeat(beat) {
   el("emotion-tag").textContent = beat.emotion || "neutral";
   el("dialogue-text").textContent = beat.line || "";
   setCamera(beat.camera || "two_shot");
-  updateMotionInspector(beat.motion_clip_id, beat.action_prompt);
+  updateMotionInspector(beat.motion_clip_id, beat.video_motion_prompt || beat.action_prompt);
 
   if (beat.pill) {
     el("stat-pill-text").textContent = beat.pill;
@@ -577,7 +634,9 @@ function applyBeat(beat) {
   const pct = ((sceneIdx + (beatIdx + 1) / Math.max(1, totalBeats)) / Math.max(1, episode.scenes.length)) * 100;
   el("timeline-fill").style.width = `${Math.min(100, pct)}%`;
 
-  speakLine(beat.line);
+  const usedVideo = playBeatVideoOrFallback(beat);
+  if (!usedVideo) speakLine(beat.line);
+  preloadUpcoming();
 }
 
 function showChoice(choice) {
@@ -653,12 +712,24 @@ el("btn-replay-end").onclick = restartEpisode;
 el("btn-pause").onclick = () => {
   paused = !paused;
   el("btn-pause").textContent = paused ? "▶" : "⏸";
+  const vid = el("clip-video");
+  if (vid && !vid.classList.contains("hidden")) {
+    if (paused) vid.pause();
+    else vid.play().catch(() => {});
+  }
 };
 el("btn-voice").onclick = () => {
   voiceEnabled = !voiceEnabled;
   el("btn-voice").textContent = voiceEnabled ? "🔊" : "🔇";
+  const vid = el("clip-video");
+  if (vid) vid.muted = !voiceEnabled;
   if (!voiceEnabled && "speechSynthesis" in window) window.speechSynthesis.cancel();
 };
+if (el("clip-video")) {
+  el("clip-video").onended = () => {
+    if (!paused) nextBeat();
+  };
+}
 
 // Quick action chips
 const quickWrap = el("quick-motions");
@@ -740,12 +811,40 @@ function animate(ts) {
 }
 requestAnimationFrame(animate);
 
-// Boot with sample episode
+async function preloadMoMaskLibrary() {
+  const dirs = ["./motions/motions", "./motions/motions_custom"];
+  let loadedCount = 0;
+  for (const dir of dirs) {
+    try {
+      const mRes = await fetch(`${dir}/manifest.json`);
+      if (!mRes.ok) continue;
+      const manifest = await mRes.json();
+      for (const item of manifest.clips || []) {
+        const cRes = await fetch(`${dir}/${item.json_file}`);
+        if (!cRes.ok) continue;
+        const clipData = await cRes.json();
+        customClips.set(item.clip_id, clipData);
+        loadedCount++;
+      }
+    } catch (_) {
+      // Optional local folder; ignore if missing
+    }
+  }
+  return loadedCount;
+}
+
+// Boot with sample episode + real MoMask motion library
 (async function boot() {
   try {
-    const res = await fetch("./episode_sample.json");
-    episode = await res.json();
+    const [epRes, loadedCount] = await Promise.all([
+      fetch("./episode_sample.json"),
+      preloadMoMaskLibrary(),
+    ]);
+    episode = await epRes.json();
     restartEpisode();
+    if (loadedCount > 0) {
+      showToast(`Loaded ${loadedCount} real MoMask 3D clips!`);
+    }
   } catch (err) {
     el("dialogue-text").textContent = "Run via a local server (e.g. npx serve) or upload episode_sample.json.";
   }

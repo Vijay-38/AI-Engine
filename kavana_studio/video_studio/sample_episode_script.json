@@ -1,0 +1,226 @@
+{
+  "episode_id": "ep01_campus_triangle_video",
+  "title": "Campus Heartthrob",
+  "aspect_ratio": "9:16",
+  "resolution": [720, 1280],
+  "style_prefix": "Pixar Disney 3D animated movie still, warm golden hour college hallway sunlight, shallow depth of field, expressive cinematic eyes, ultra detailed skin and hair, vertical 9:16 framing, no text, no watermark",
+  "characters": {
+    "aanya": {
+      "name": "Aanya",
+      "ref_image": "refs/aanya.png",
+      "appearance": "young Indian college woman, big expressive brown eyes, long wavy dark brown hair, pastel pink fitted top, light blue jeans, delicate necklace",
+      "edge_tts_voice": "hi-IN-SwaraNeural",
+      "sarvam_speaker": "anushka"
+    },
+    "rohan": {
+      "name": "Rohan",
+      "ref_image": "refs/rohan.png",
+      "appearance": "handsome young Indian college man, thick dark messy hair, sharp eyebrows, black button-down shirt with sleeves rolled, dark backpack",
+      "edge_tts_voice": "hi-IN-MadhurNeural",
+      "sarvam_speaker": "abhilash"
+    },
+    "ranbir": {
+      "name": "Ranbir",
+      "ref_image": "refs/ranbir.png",
+      "appearance": "charming young Indian college heartthrob, wavy dark hair, warm confident smile, crisp white open-collar shirt, soft golden rim light",
+      "edge_tts_voice": "hi-IN-MadhurNeural",
+      "sarvam_speaker": "karun"
+    }
+  },
+  "initial_stats": {
+    "rohan_jealousy": 35,
+    "ranbir_interest": 15,
+    "confidence": 50
+  },
+  "start_scene": "s1_confront",
+  "scenes": [
+    {
+      "scene_id": "s1_confront",
+      "beats": [
+        {
+          "clip_id": "s1_b0_aanya_shock",
+          "speaker": "aanya",
+          "emotion": "shocked",
+          "line": "Rohan! Tum dono yahan kya kar rahe ho?",
+          "camera": "closeup_aanya",
+          "image_prompt": "close-up of Aanya looking shocked and hurt in a sunlit college hallway, eyebrows raised, mouth slightly open",
+          "video_motion_prompt": "subtle handheld camera push-in, Aanya blinks in disbelief, chest breathing emotionally, hair gently swaying, mouth speaking angrily",
+          "video_url": "clips/s1_b0_aanya_shock.mp4"
+        },
+        {
+          "clip_id": "s1_b1_rohan_defensive",
+          "speaker": "rohan",
+          "emotion": "defensive",
+          "line": "Relax yaar, ise saans lene mein dikkat ho rahi thi. Aur isko problem hoti hai toh main ignore nahi karta.",
+          "camera": "closeup_rohan",
+          "image_prompt": "medium close-up of Rohan in black shirt and backpack looking defensive and irritated, slightly turning away, blurred college hallway behind",
+          "video_motion_prompt": "Rohan shrugs defensively and gestures slightly with one hand while talking, natural blinking, slow cinematic dolly",
+          "toast": "Rohan's Attention: Unlocked",
+          "pill": "Rohan's Attention: Unlocked",
+          "video_url": "clips/s1_b1_rohan_defensive.mp4"
+        }
+      ],
+      "choice": {
+        "prompt": "What will you do?",
+        "options": [
+          {
+            "key": "A",
+            "label": "Confront him",
+            "stat_delta": { "confidence": 20, "rohan_jealousy": 10 },
+            "next_scene": "s2_confront_yes"
+          },
+          {
+            "key": "B",
+            "label": "Cry and leave",
+            "stat_delta": { "confidence": -10, "rohan_jealousy": 20 },
+            "next_scene": "s2_cry_leave"
+          }
+        ]
+      }
+    },
+    {
+      "scene_id": "s2_confront_yes",
+      "beats": [
+        {
+          "clip_id": "s2a_b0_aanya_tears",
+          "speaker": "aanya",
+          "emotion": "crying",
+          "line": "Tumhe pata hai tumhari in harkaton se mujhe kitni dikkat hoti hai?",
+          "camera": "closeup_aanya",
+          "image_prompt": "close-up of Aanya with glistening tears rolling down her cheeks, heartbroken expression, warm blurred background",
+          "video_motion_prompt": "subtle tear shimmer, Aanya trembles softly while speaking, slow emotional zoom in",
+          "video_url": "clips/s2a_b0_aanya_tears.mp4"
+        },
+        {
+          "clip_id": "s2a_b1_ranbir_notices",
+          "speaker": "ranbir",
+          "emotion": "gentle",
+          "line": "Tum hamesha uske peeche kyun bhaagti ho? Usse farak hi nahi padta tumhe kaisa lagta hai.",
+          "camera": "closeup_ranbir",
+          "image_prompt": "medium close-up of Ranbir in crisp white shirt turning thoughtfully toward camera with empathetic soft gaze, warm golden sunlight",
+          "video_motion_prompt": "Ranbir steps slightly closer with a calm empathetic expression, gentle head tilt while speaking, shallow depth of field",
+          "toast": "The campus heartthrob just noticed you.",
+          "meter": { "label": "✨ Ranbir's Interest", "stat": "ranbir_interest", "delta": 25 },
+          "video_url": "clips/s2a_b1_ranbir_notices.mp4"
+        }
+      ],
+      "next_scene": "s3_date_ask"
+    },
+    {
+      "scene_id": "s2_cry_leave",
+      "beats": [
+        {
+          "clip_id": "s2b_b0_aanya_leave",
+          "speaker": "aanya",
+          "emotion": "crying",
+          "line": "Chhodo Rohan... mujhe tumse ab koi baat nahi karni.",
+          "camera": "two_shot",
+          "image_prompt": "medium shot of Aanya wiping a tear and turning away hurt in a golden sunlit college corridor, soft bokeh students behind",
+          "video_motion_prompt": "Aanya wipes her cheek sadly and turns her shoulders slightly away, warm sunlight flare",
+          "video_url": "clips/s2b_b0_aanya_leave.mp4"
+        },
+        {
+          "clip_id": "s2b_b1_ranbir_notebook",
+          "speaker": "ranbir",
+          "emotion": "gentle",
+          "line": "Ruko! Ye tumhari notebook gir gayi thi. Usse farak nahi padta, par mujhe padta hai.",
+          "camera": "closeup_ranbir",
+          "image_prompt": "medium close-up of Ranbir holding a notebook warmly with a gentle sincere smile, sunlit hallway",
+          "video_motion_prompt": "Ranbir holds up the notebook slightly while smiling warmly and speaking",
+          "toast": "The campus heartthrob just noticed you.",
+          "meter": { "label": "✨ Ranbir's Interest", "stat": "ranbir_interest", "delta": 30 },
+          "video_url": "clips/s2b_b1_ranbir_notebook.mp4"
+        }
+      ],
+      "next_scene": "s3_date_ask"
+    },
+    {
+      "scene_id": "s3_date_ask",
+      "beats": [
+        {
+          "clip_id": "s3_b0_rohan_jealous",
+          "speaker": "rohan",
+          "emotion": "jealous",
+          "line": "...",
+          "camera": "closeup_rohan",
+          "image_prompt": "dramatic medium shot of Rohan staring intensely with clenched jaw and jealous glare from across the hallway",
+          "video_motion_prompt": "slow dramatic push-in on Rohan's eyes narrowing with jealousy, slight jaw clench",
+          "toast": "Jealousy detected.",
+          "meter": { "label": "💚 Rohan's Jealousy", "stat": "rohan_jealousy", "delta": 35 },
+          "video_url": "clips/s3_b0_rohan_jealous.mp4"
+        },
+        {
+          "clip_id": "s3_b1_ranbir_date",
+          "speaker": "ranbir",
+          "emotion": "happy",
+          "line": "Ek baat poochun? Agar main tumhe date pe le jaana chahun, toh tum chalogi?",
+          "camera": "closeup_ranbir",
+          "image_prompt": "close-up of Ranbir smiling charmingly in golden hour backlight, warm eyes focused on camera",
+          "video_motion_prompt": "Ranbir gives a confident shy smile, slight eyebrow raise, soft camera glow",
+          "video_url": "clips/s3_b1_ranbir_date.mp4"
+        }
+      ],
+      "choice": {
+        "prompt": "Ranbir ko kya jawab dogi?",
+        "options": [
+          {
+            "key": "A",
+            "label": "🔥 Haan",
+            "stat_delta": { "ranbir_interest": 35, "rohan_jealousy": 25 },
+            "next_scene": "s4_rohan_stops"
+          },
+          {
+            "key": "B",
+            "label": "👀 Nahi",
+            "stat_delta": { "ranbir_interest": -10, "rohan_jealousy": -10 },
+            "next_scene": "s4_rohan_stops"
+          }
+        ]
+      }
+    },
+    {
+      "scene_id": "s4_rohan_stops",
+      "beats": [
+        {
+          "clip_id": "s4_b0_rohan_stops",
+          "speaker": "rohan",
+          "emotion": "angry",
+          "line": "Oye ek minute! Tum dono kahan ja rahe ho? She is my girlfriend!",
+          "camera": "two_shot",
+          "image_prompt": "dramatic close-up of Rohan shouting angrily in disbelief in the middle of a crowded blurred college hallway",
+          "video_motion_prompt": "dynamic quick zoom-in as Rohan reacts intensely, brows furrowed, mouth speaking loudly",
+          "toast": "Silence. Everyone heard that.",
+          "meter": { "label": "💚 Rohan's Jealousy", "stat": "rohan_jealousy", "delta": 15 },
+          "video_url": "clips/s4_b0_rohan_stops.mp4"
+        },
+        {
+          "clip_id": "s4_b1_ranbir_comeback",
+          "speaker": "ranbir",
+          "emotion": "confident",
+          "line": "Toh phir usse girlfriend ki tarah treat bhi kiya kar.",
+          "camera": "closeup_ranbir",
+          "image_prompt": "close-up of Ranbir looking calm, composed, and fiercely protective with a confident half-smile",
+          "video_motion_prompt": "calm steady camera, Ranbir speaks smoothly with slight confident nod",
+          "video_url": "clips/s4_b1_ranbir_comeback.mp4"
+        }
+      ],
+      "choice": {
+        "prompt": "Final choice",
+        "options": [
+          {
+            "key": "A",
+            "label": "❤️ Ranbir ke saath jaungi.",
+            "stat_delta": { "ranbir_interest": 25 },
+            "ending": "You chose Ranbir — a fresh start with the campus heartthrob!"
+          },
+          {
+            "key": "B",
+            "label": "❤️ Rohan ko ek chance dungi.",
+            "stat_delta": { "rohan_jealousy": -20, "confidence": 15 },
+            "ending": "You gave Rohan one last chance — he has a lot to prove."
+          }
+        ]
+      }
+    }
+  ]
+}
