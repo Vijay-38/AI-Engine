@@ -78,14 +78,25 @@ def main() -> None:
         dummy_e = torch.tensor([0], dtype=torch.long)
         dummy_s = torch.tensor([0], dtype=torch.long)
         args.export_onnx.parent.mkdir(parents=True, exist_ok=True)
-        torch.onnx.export(
-            model_cpu,
-            (dummy_x, dummy_t, dummy_c, dummy_e, dummy_s),
-            str(args.export_onnx),
-            input_names=["latent", "timestep", "char_id", "emo_id", "shot_id"],
-            output_names=["noise_pred"],
-            opset_version=17,
-        )
+        try:
+            torch.onnx.export(
+                model_cpu,
+                (dummy_x, dummy_t, dummy_c, dummy_e, dummy_s),
+                str(args.export_onnx),
+                input_names=["latent", "timestep", "char_id", "emo_id", "shot_id"],
+                output_names=["noise_pred"],
+                opset_version=17,
+                dynamo=False,
+            )
+        except TypeError:
+            torch.onnx.export(
+                model_cpu,
+                (dummy_x, dummy_t, dummy_c, dummy_e, dummy_s),
+                str(args.export_onnx),
+                input_names=["latent", "timestep", "char_id", "emo_id", "shot_id"],
+                output_names=["noise_pred"],
+                opset_version=17,
+            )
         print(f"[OK] Exported ONNX -> {args.export_onnx} ({args.export_onnx.stat().st_size / (1024**2):.1f} MB)")
         return
 

@@ -59,15 +59,18 @@ def _decode_and_save_grid(latents, out_path: Path, device, cols: int = 4) -> Non
 def main() -> None:
     parser = argparse.ArgumentParser(description="Stage 2: Train TinyKavanaUNet from scratch")
     parser.add_argument("--data", type=Path, default=Path("/kaggle/working/tiny_kavana_data/dataset_latents.pt"))
-    parser.add_argument("--out", type=Path, default=Path("/kaggle/working/tiny_kavana_model"))
-    parser.add_argument("--base-ch", type=int, default=128, help="128 -> ~38M params (~76 MB FP16)")
+    parser.add_argument("--out", type=Path, default=Path("/kaggle/working/tiny_kavana_model_v2"))
+    parser.add_argument("--base-ch", type=int, default=192, help="192 -> ~55M params (~110 MB FP16), 128 -> ~24.5M (~47 MB)")
     parser.add_argument("--cond-dim", type=int, default=512)
-    parser.add_argument("--epochs", type=int, default=180)
+    parser.add_argument("--epochs", type=int, default=800)
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--lr", type=float, default=2e-4)
     parser.add_argument("--cfg-drop", type=float, default=0.10, help="Unconditional dropout for CFG")
     parser.add_argument("--ema-decay", type=float, default=0.995)
-    parser.add_argument("--sample-steps", type=int, default=28)
+    parser.add_argument("--flip-aug", action="store_true", help="Random horizontal flip in latent space (2x free data)")
+    parser.add_argument("--save-every", type=int, default=200, help="Save preview grid + checkpoint every N epochs")
+    parser.add_argument("--sample-steps", type=int, default=32)
+    parser.add_argument("--resume", type=Path, default=None, help="Optional checkpoint .pt to continue training")
     args = parser.parse_args()
 
     import torch
@@ -102,6 +105,10 @@ def main() -> None:
         num_emos=len(EMOTIONS),
         num_shots=len(SHOTS),
     ).to(device)
+    if args.resume and args.resume.exists():
+        resumed = torch.load(args.resume, map_location="cpu", weights_only=True)
+        model.load_state_dict({k: v.float() for k, v in resumed.items()})
+        print(f"[INFO] Resumed weights from {args.resume}")
     ema_model = copy.deepcopy(model).eval()
     for p in ema_model.parameters():
         p.requires_grad_(False)
@@ -114,6 +121,16 @@ def main() -> None:
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs, eta_min=args.lr * 0.05)
     scaler = torch.amp.GradScaler("cuda", enabled=(device.type == "cuda"))
 
+    test_pairs = [
+        (0, 1, 0), (0, 2, 0), (0, 4, 0), (0, 5, 0),  # aanya: happy, angry, crying, shocked
+        (1, 1, 0), (1, 2, 0), (1, 3, 0), (1, 5, 0),  # rohan: happy, angry, jealous, shocked
+        (2, 1, 0), (2, 2, 0), (2, 4, 0), (2, 6, 0),  # ranbir: happy, angry, crying, shy
+    ]
+    c_test = torch.tensor([x[0] for x in test_pairs], device=device)
+    e_test = torch.tensor([x[1] for x in test_pairs], device=device)
+    s_test = torch.tensor([x[2] for x in test_pairs], device=device)
+
+    global_step = 0
     for epoch in range(1, args.epochs + 1):
         model.train()
         ep_losses: List[float] = []
@@ -123,6 +140,13 @@ def main() -> None:
             eid = eid.to(device)
             sid = sid.to(device)
             b = x0.shape[0]
+
+            # Horizontal flip augmentation in latent space (free 2x data)
+            if args.flip_aug:
+                flip_mask = torch.rand(b, device=device) < 0.5
+                if flip_mask.any():
+                    x0 = x0.clone()
+                    x0[flip_mask] = torch.flip(x0[flip_mask], dims=[-1])
 
             # Classifier-Free Guidance conditioning dropout
             if args.cfg_drop > 0:
@@ -150,17 +174,32 @@ def main() -> None:
             scaler.step(optimizer)
             scaler.update()
 
-            # EMA update
+            # EMA with warmup so initial random weights don't slow convergence
+            global_step += 1
+            decay = min(args.ema_decay, (1.0 + global_step) / (10.0 + global_step))
             with torch.no_grad():
                 for pe, pm in zip(ema_model.parameters(), model.parameters()):
-                    pe.mul_(args.ema_decay).add_(pm, alpha=1.0 - args.ema_decay)
+                    pe.mul_(decay).add_(pm, alpha=1.0 - decay)
 
             ep_losses.append(float(raw_mse.mean().item()))
 
         scheduler.step()
-        if epoch == 1 or epoch % 20 == 0 or epoch == args.epochs:
+        if epoch == 1 or epoch % 40 == 0 or epoch == args.epochs:
             avg_mse = sum(ep_losses) / max(1, len(ep_losses))
-            print(f"  [Epoch {epoch:03d}/{args.epochs}] mse={avg_mse:.4f} lr={scheduler.get_last_lr()[0]:.2e}")
+            print(f"  [Epoch {epoch:03d}/{args.epochs} | step {global_step}] mse={avg_mse:.4f} lr={scheduler.get_last_lr()[0]:.2e}")
+
+        if args.save_every > 0 and epoch % args.save_every == 0 and epoch < args.epochs:
+            fp16_tmp = {k: v.half().cpu() for k, v in ema_model.state_dict().items()}
+            torch.save(fp16_tmp, args.out / f"tiny_kavana_ep{epoch:04d}.pt")
+            ema_model.eval()
+            samp_norm = schedule.sample_ddim(
+                ema_model, (len(test_pairs), latents.shape[1], lh, lw),
+                c_test, e_test, s_test, steps=args.sample_steps, cfg_scale=3.5, seed=42,
+            )
+            _decode_and_save_grid(
+                samp_norm * lat_std.to(device) + lat_mean.to(device),
+                args.out / f"samples_ep{epoch:04d}.png", device, cols=4,
+            )
 
     # Save compact FP16 model + config
     cfg = {
