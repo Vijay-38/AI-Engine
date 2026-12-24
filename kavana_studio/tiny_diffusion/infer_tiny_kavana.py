@@ -60,6 +60,7 @@ def main() -> None:
     parser.add_argument("--steps", type=int, default=28)
     parser.add_argument("--cfg", type=float, default=3.5)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--upscale", action="store_true", help="2x sharpen/upscale (Real-ESRGAN if installed, else Lanczos+Unsharp)")
     parser.add_argument("--out", type=Path, default=Path("out_tiny.png"))
     parser.add_argument("--export-onnx", type=Path, default=None)
     args = parser.parse_args()
@@ -100,8 +101,8 @@ def main() -> None:
         print(f"[OK] Exported ONNX -> {args.export_onnx} ({args.export_onnx.stat().st_size / (1024**2):.1f} MB)")
         return
 
-    from diffusers import AutoencoderTiny
-    from PIL import Image
+    from diffusers import AutoencoderKL, AutoencoderTiny
+    from PIL import Image, ImageFilter
 
     schedule = LinearNoiseSchedule(num_steps=1000, device=device)
     cid = torch.tensor([CHAR_TO_ID[args.character]], device=device)
@@ -120,13 +121,42 @@ def main() -> None:
     lat_std = torch.tensor(cfg["lat_std"], device=device).view(1, -1, 1, 1)
     lat = lat_norm * lat_std + lat_mean
 
-    taesd = AutoencoderTiny.from_pretrained("madebyollin/taesdxl", torch_dtype=torch.float32).to(device).eval()
-    with torch.no_grad():
-        dec = taesd.decode(lat).sample
-        dec = (dec.clamp(-1.0, 1.0) + 1.0) * 0.5
-        arr = (dec[0].permute(1, 2, 0).cpu().numpy() * 255.0).clip(0, 255).astype("uint8")
-    Image.fromarray(arr).save(args.out)
-    print(f"[OK] Generated {args.character}/{args.emotion}/{args.shot} on {device} -> {args.out}")
+    encoder_type = cfg.get("encoder_type", "taesdxl")
+    if encoder_type == "vae":
+        ae = AutoencoderKL.from_pretrained("madebyollin/sdxl-vae-fp16-fix", torch_dtype=torch.float32).to(device).eval()
+        with torch.no_grad():
+            dec = ae.decode(lat / ae.config.scaling_factor).sample
+    else:
+        ae = AutoencoderTiny.from_pretrained("madebyollin/taesdxl", torch_dtype=torch.float32).to(device).eval()
+        with torch.no_grad():
+            dec = ae.decode(lat).sample
+
+    dec = (dec.clamp(-1.0, 1.0) + 1.0) * 0.5
+    arr = (dec[0].permute(1, 2, 0).cpu().numpy() * 255.0).clip(0, 255).astype("uint8")
+    img = Image.fromarray(arr)
+
+    if args.upscale:
+        try:
+            from realesrgan import RealESRGANer
+            from basicsr.archs.rrdbnet_arch import RRDBNet
+            import numpy as np
+            model_up = RRDBNet(num_in_ch=3, num_out_ch=3, num_feat=64, num_block=6, num_grow_ch=32, scale=4)
+            upsampler = RealESRGANer(
+                scale=4,
+                model_path="https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.2.4/RealESRGAN_x4plus_anime_6B.pth",
+                model=model_up, tile=0, tile_pad=10, pre_pad=0, half=(device.type == "cuda"),
+            )
+            bgr = arr[:, :, ::-1].copy()
+            out_bgr, _ = upsampler.enhance(bgr, outscale=2)
+            img = Image.fromarray(out_bgr[:, :, ::-1])
+            print("[UPSCALE] Applied Real-ESRGAN anime 2x")
+        except Exception as exc:
+            print(f"[UPSCALE] Fallback Lanczos+Unsharp ({exc})")
+            img = img.resize((img.width * 2, img.height * 2), Image.Resampling.LANCZOS)
+            img = img.filter(ImageFilter.UnsharpMask(radius=1.4, percent=120, threshold=3))
+
+    img.save(args.out)
+    print(f"[OK] Generated {args.character}/{args.emotion}/{args.shot} ({img.width}x{img.height}, {encoder_type}) on {device} -> {args.out}")
 
 
 if __name__ == "__main__":

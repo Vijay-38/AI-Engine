@@ -74,18 +74,19 @@ def _save_grid(images: List, out_path: Path, cols: int = 6) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Stage 1: Generate TinyKavana teacher latents")
-    parser.add_argument("--out", type=Path, default=Path("/kaggle/working/tiny_kavana_data"))
-    parser.add_argument("--samples-per-combo", type=int, default=2, help="Images per (char, emotion, shot). 3*8*3*N")
+    parser.add_argument("--out", type=Path, default=Path("/kaggle/working/tiny_kavana_data_v3"))
+    parser.add_argument("--samples-per-combo", type=int, default=6, help="Images per (char, emotion, shot). 3*8*3*6=432")
     parser.add_argument("--gen-width", type=int, default=512)
     parser.add_argument("--gen-height", type=int, default=896)
-    parser.add_argument("--student-width", type=int, default=256, help="Student target width (divisible by 16)")
-    parser.add_argument("--student-height", type=int, default=448, help="Student target height (divisible by 16)")
+    parser.add_argument("--student-width", type=int, default=320, help="Student target width (divisible by 16)")
+    parser.add_argument("--student-height", type=int, default=576, help="Student target height (divisible by 16)")
+    parser.add_argument("--encoder", choices=["vae", "taesdxl"], default="vae", help="vae = sharper eyes/lips, taesdxl = tiny 5MB")
     parser.add_argument("--steps", type=int, default=24)
     parser.add_argument("--seed", type=int, default=100)
     args = parser.parse_args()
 
     import torch
-    from diffusers import AutoPipelineForText2Image, AutoencoderTiny
+    from diffusers import AutoPipelineForText2Image, AutoencoderKL, AutoencoderTiny
     from PIL import Image
     from torchvision import transforms
 
@@ -139,8 +140,17 @@ def main() -> None:
         weight_name="ip-adapter_sdxl.bin",
     )
 
-    # Load tiny ~5 MB autoencoder matching SDXL latent space
-    taesd = AutoencoderTiny.from_pretrained("madebyollin/taesdxl", torch_dtype=torch.float16).to(device).eval()
+    # Load autoencoder matching SDXL latent space (vae = crispest eyes/skin, taesdxl = tiny 5MB)
+    if args.encoder == "vae":
+        encoder_model = AutoencoderKL.from_pretrained(
+            "madebyollin/sdxl-vae-fp16-fix", torch_dtype=torch.float16
+        ).to(device).eval()
+        print("[ENCODER] Using madebyollin/sdxl-vae-fp16-fix (sharp latent encoding)")
+    else:
+        encoder_model = AutoencoderTiny.from_pretrained(
+            "madebyollin/taesdxl", torch_dtype=torch.float16
+        ).to(device).eval()
+        print("[ENCODER] Using madebyollin/taesdxl (~5 MB tiny autoencoder)")
     to_tensor = transforms.Compose([
         transforms.Resize((args.student_height, args.student_width), interpolation=transforms.InterpolationMode.LANCZOS),
         transforms.ToTensor(),
@@ -186,7 +196,11 @@ def main() -> None:
 
                     with torch.no_grad():
                         pix = to_tensor(im).unsqueeze(0).to(device, dtype=torch.float16)
-                        lat = taesd.encode(pix).latents.float().cpu()
+                        if args.encoder == "vae":
+                            lat = encoder_model.encode(pix).latent_dist.sample() * encoder_model.config.scaling_factor
+                            lat = lat.float().cpu()
+                        else:
+                            lat = encoder_model.encode(pix).latents.float().cpu()
 
                     latents_list.append(lat)
                     char_ids.append(CHAR_TO_ID[ch])
@@ -199,7 +213,7 @@ def main() -> None:
                     if count % 12 == 0 or count == total:
                         print(f"  [{count:03d}/{total}] {ch}/{emo}/{shot} latent={tuple(lat.shape)}")
 
-    del pipe, taesd
+    del pipe, encoder_model
     torch.cuda.empty_cache()
 
     lat_tensor = torch.cat(latents_list, dim=0)
@@ -210,6 +224,7 @@ def main() -> None:
         "shot_ids": torch.tensor(shot_ids, dtype=torch.long),
         "student_width": args.student_width,
         "student_height": args.student_height,
+        "encoder_type": args.encoder,
         "characters": CHARACTERS,
         "emotions": EMOTIONS,
         "shots": SHOTS,

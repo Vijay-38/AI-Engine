@@ -30,20 +30,26 @@ from model import (
 )
 
 
-def _decode_and_save_grid(latents, out_path: Path, device, cols: int = 4) -> None:
+def _decode_and_save_grid(latents, out_path: Path, device, cols: int = 4, encoder_type: str = "taesdxl") -> None:
     import torch
-    from diffusers import AutoencoderTiny
+    from diffusers import AutoencoderKL, AutoencoderTiny
     from PIL import Image
 
-    taesd = AutoencoderTiny.from_pretrained("madebyollin/taesdxl", torch_dtype=torch.float32).to(device).eval()
+    if encoder_type == "vae":
+        ae = AutoencoderKL.from_pretrained("madebyollin/sdxl-vae-fp16-fix", torch_dtype=torch.float32).to(device).eval()
+        with torch.no_grad():
+            dec = ae.decode(latents.to(device, dtype=torch.float32) / ae.config.scaling_factor).sample
+    else:
+        ae = AutoencoderTiny.from_pretrained("madebyollin/taesdxl", torch_dtype=torch.float32).to(device).eval()
+        with torch.no_grad():
+            dec = ae.decode(latents.to(device, dtype=torch.float32)).sample
+
     imgs: List[Image.Image] = []
-    with torch.no_grad():
-        dec = taesd.decode(latents.to(device, dtype=torch.float32)).sample
-        dec = (dec.clamp(-1.0, 1.0) + 1.0) * 0.5
-        for i in range(dec.shape[0]):
-            arr = (dec[i].permute(1, 2, 0).cpu().numpy() * 255.0).clip(0, 255).astype("uint8")
-            imgs.append(Image.fromarray(arr))
-    del taesd
+    dec = (dec.clamp(-1.0, 1.0) + 1.0) * 0.5
+    for i in range(dec.shape[0]):
+        arr = (dec[i].permute(1, 2, 0).cpu().numpy() * 255.0).clip(0, 255).astype("uint8")
+        imgs.append(Image.fromarray(arr))
+    del ae
     torch.cuda.empty_cache()
 
     w, h = imgs[0].size
@@ -53,7 +59,7 @@ def _decode_and_save_grid(latents, out_path: Path, device, cols: int = 4) -> Non
         r, c = divmod(i, cols)
         grid.paste(im, (c * w, r * h))
     grid.save(out_path)
-    print(f"[SAMPLE] Saved decoded preview grid -> {out_path}")
+    print(f"[SAMPLE] Saved decoded preview grid ({encoder_type}) -> {out_path}")
 
 
 def main() -> None:
@@ -86,13 +92,14 @@ def main() -> None:
     emo_ids = blob["emo_ids"].long()
     shot_ids = blob["shot_ids"].long()
     lh, lw = latents.shape[-2], latents.shape[-1]
+    encoder_type = str(blob.get("encoder_type", "taesdxl"))
 
     # Normalize latents per channel for stable fast training from scratch
     lat_mean = latents.mean(dim=(0, 2, 3), keepdim=True)
     lat_std = latents.std(dim=(0, 2, 3), keepdim=True).clamp(min=1e-4)
     latents_norm = (latents - lat_mean) / lat_std
 
-    print(f"[INFO] Dataset: {len(latents)} latents | shape={tuple(latents.shape)} | device={device}")
+    print(f"[INFO] Dataset: {len(latents)} latents | shape={tuple(latents.shape)} | encoder={encoder_type} | device={device}")
 
     ds = TensorDataset(latents_norm, char_ids, emo_ids, shot_ids)
     loader = DataLoader(ds, batch_size=min(args.batch_size, len(ds)), shuffle=True, drop_last=False)
@@ -198,7 +205,7 @@ def main() -> None:
             )
             _decode_and_save_grid(
                 samp_norm * lat_std.to(device) + lat_mean.to(device),
-                args.out / f"samples_ep{epoch:04d}.png", device, cols=4,
+                args.out / f"samples_ep{epoch:04d}.png", device, cols=4, encoder_type=encoder_type,
             )
 
     # Save compact FP16 model + config
@@ -210,6 +217,7 @@ def main() -> None:
         "latent_width": int(lw),
         "student_height": int(blob.get("student_height", lh * 8)),
         "student_width": int(blob.get("student_width", lw * 8)),
+        "encoder_type": encoder_type,
         "characters": CHARACTERS,
         "emotions": EMOTIONS,
         "shots": SHOTS,
@@ -243,7 +251,7 @@ def main() -> None:
         seed=42,
     )
     samp_lat = samp_norm * lat_std.to(device) + lat_mean.to(device)
-    _decode_and_save_grid(samp_lat, args.out / "samples_final.png", device, cols=4)
+    _decode_and_save_grid(samp_lat, args.out / "samples_final.png", device, cols=4, encoder_type=encoder_type)
 
 
 if __name__ == "__main__":
