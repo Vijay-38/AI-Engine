@@ -86,6 +86,7 @@ def main() -> None:
     parser.add_argument("--gpu-id", type=int, default=0, help="CUDA device index (0 or 1)")
     parser.add_argument("--shard-id", type=int, default=0, help="Worker shard index for multi-GPU")
     parser.add_argument("--num-shards", type=int, default=1, help="Total parallel workers (e.g. 2 for dual T4)")
+    parser.add_argument("--heroes-only", action="store_true", help="Ensure all character hero portraits exist then exit")
     parser.add_argument("--merge-only", action="store_true", help="Merge shard_*.pt files into dataset_latents.pt")
     args = parser.parse_args()
 
@@ -156,6 +157,12 @@ def main() -> None:
             im.save(local_ref)
             hero_imgs[ch] = im
             print(f"[REF] Generated hero -> {local_ref.name}")
+
+    if args.heroes_only:
+        del pipe
+        torch.cuda.empty_cache()
+        print("[OK] All character hero portraits ready.")
+        return
 
     pipe.load_ip_adapter(
         "h94/IP-Adapter",
