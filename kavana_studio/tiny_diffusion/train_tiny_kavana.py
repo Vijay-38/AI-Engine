@@ -77,6 +77,7 @@ def main() -> None:
     parser.add_argument("--save-every", type=int, default=200, help="Save preview grid + checkpoint every N epochs")
     parser.add_argument("--sample-steps", type=int, default=32)
     parser.add_argument("--resume", type=Path, default=None, help="Optional checkpoint .pt to continue training")
+    parser.add_argument("--multi-gpu", action="store_true", help="Use DataParallel across all visible GPUs (2x T4)")
     args = parser.parse_args()
 
     import torch
@@ -123,6 +124,11 @@ def main() -> None:
     n_params = count_params(model)
     print(f"[INFO] TinyKavanaUNet params: {n_params:,} (~{n_params * 2 / (1024**2):.1f} MB in FP16)")
 
+    train_model = model
+    if args.multi_gpu and device.type == "cuda" and torch.cuda.device_count() > 1:
+        print(f"[MULTI-GPU] Enabling DataParallel across {torch.cuda.device_count()} GPUs!")
+        train_model = torch.nn.DataParallel(model)
+
     schedule = LinearNoiseSchedule(num_steps=1000, device=device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-2)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs, eta_min=args.lr * 0.05)
@@ -168,7 +174,7 @@ def main() -> None:
 
             optimizer.zero_grad(set_to_none=True)
             with torch.amp.autocast("cuda", enabled=(device.type == "cuda")):
-                pred = model(xt, t, cid, eid, sid)
+                pred = train_model(xt, t, cid, eid, sid)
                 raw_mse = F.mse_loss(pred.float(), noise.float(), reduction="none").mean(dim=(1, 2, 3))
                 alpha = schedule.alphas_cumprod[t]
                 snr = alpha / (1.0 - alpha).clamp(min=1e-6)

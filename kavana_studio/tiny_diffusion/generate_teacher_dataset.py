@@ -83,14 +83,37 @@ def main() -> None:
     parser.add_argument("--encoder", choices=["vae", "taesdxl"], default="vae", help="vae = sharper eyes/lips, taesdxl = tiny 5MB")
     parser.add_argument("--steps", type=int, default=24)
     parser.add_argument("--seed", type=int, default=100)
+    parser.add_argument("--gpu-id", type=int, default=0, help="CUDA device index (0 or 1)")
+    parser.add_argument("--shard-id", type=int, default=0, help="Worker shard index for multi-GPU")
+    parser.add_argument("--num-shards", type=int, default=1, help="Total parallel workers (e.g. 2 for dual T4)")
+    parser.add_argument("--merge-only", action="store_true", help="Merge shard_*.pt files into dataset_latents.pt")
     args = parser.parse_args()
 
     import torch
+
+    if args.merge_only:
+        shards = sorted(args.out.glob("dataset_shard_*.pt"))
+        if not shards:
+            raise FileNotFoundError(f"No dataset_shard_*.pt files found in {args.out}")
+        blobs = [torch.load(s, map_location="cpu", weights_only=False) for s in shards]
+        merged = dict(blobs[0])
+        merged["latents"] = torch.cat([b["latents"] for b in blobs], dim=0)
+        merged["char_ids"] = torch.cat([b["char_ids"] for b in blobs], dim=0)
+        merged["emo_ids"] = torch.cat([b["emo_ids"] for b in blobs], dim=0)
+        merged["shot_ids"] = torch.cat([b["shot_ids"] for b in blobs], dim=0)
+        out_pt = args.out / "dataset_latents.pt"
+        torch.save(merged, out_pt)
+        mb = out_pt.stat().st_size / (1024 * 1024)
+        print(f"[MERGED] {len(shards)} shards -> {tuple(merged['latents'].shape)} at {out_pt} ({mb:.1f} MB)")
+        return
+
     from diffusers import AutoPipelineForText2Image, AutoencoderKL, AutoencoderTiny
     from PIL import Image
     from torchvision import transforms
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    device = torch.device(f"cuda:{args.gpu_id}" if torch.cuda.is_available() else "cpu")
+    if device.type == "cuda":
+        torch.cuda.set_device(device)
     args.out.mkdir(parents=True, exist_ok=True)
     refs_dir = args.out / "refs"
     refs_dir.mkdir(parents=True, exist_ok=True)
@@ -163,55 +186,69 @@ def main() -> None:
     shot_ids: List[int] = []
     preview_imgs: List[Image.Image] = []
 
-    total = len(CHARACTERS) * len(EMOTIONS) * len(SHOTS) * args.samples_per_combo
-    print(f"[INFO] Generating {total} teacher image(s) -> {args.student_width}x{args.student_height} latents")
+    all_jobs = [
+        (ch, emo, shot, k)
+        for ch in CHARACTERS
+        for emo in EMOTIONS
+        for shot in SHOTS
+        for k in range(args.samples_per_combo)
+    ]
+    my_jobs = [
+        (idx, job)
+        for idx, job in enumerate(all_jobs)
+        if idx % args.num_shards == args.shard_id
+    ]
+    total = len(my_jobs)
+    print(
+        f"[INFO] Shard {args.shard_id}/{args.num_shards} on {device}: "
+        f"{total} / {len(all_jobs)} teacher image(s) -> {args.student_width}x{args.student_height} latents"
+    )
     count = 0
-
-    for ch in CHARACTERS:
-        for emo in EMOTIONS:
-            is_intense = emo in INTENSE_EMOTIONS
-            ip_scale = 0.42 if is_intense else 0.58
-            neg = (NO_SMILE_NEG + BASE_NEGATIVE) if is_intense else BASE_NEGATIVE
+    current_emo = None
+    for global_idx, (ch, emo, shot, k) in my_jobs:
+        is_intense = emo in INTENSE_EMOTIONS
+        ip_scale = 0.42 if is_intense else 0.58
+        neg = (NO_SMILE_NEG + BASE_NEGATIVE) if is_intense else BASE_NEGATIVE
+        if emo != current_emo:
             pipe.set_ip_adapter_scale(ip_scale)
+            current_emo = emo
 
-            for shot in SHOTS:
-                for k in range(args.samples_per_combo):
-                    count += 1
-                    seed = args.seed + count * 17
-                    prompt = (
-                        f"Pixar Disney 3D animated movie still, {EMOTION_DESC[emo]}, "
-                        f"{SHOT_DESC[shot]} of {CHAR_APPEARANCE[ch]}, golden hour college hallway bokeh"
-                    )
-                    gen = torch.Generator(device=device).manual_seed(seed)
-                    im = pipe(
-                        prompt=prompt,
-                        negative_prompt=neg,
-                        ip_adapter_image=hero_imgs[ch],
-                        width=args.gen_width,
-                        height=args.gen_height,
-                        num_inference_steps=args.steps,
-                        guidance_scale=7.0,
-                        generator=gen,
-                    ).images[0]
+        count += 1
+        seed = args.seed + (global_idx + 1) * 17
+        prompt = (
+            f"Pixar Disney 3D animated movie still, {EMOTION_DESC[emo]}, "
+            f"{SHOT_DESC[shot]} of {CHAR_APPEARANCE[ch]}, golden hour college hallway bokeh"
+        )
+        gen = torch.Generator(device=device).manual_seed(seed)
+        im = pipe(
+            prompt=prompt,
+            negative_prompt=neg,
+            ip_adapter_image=hero_imgs[ch],
+            width=args.gen_width,
+            height=args.gen_height,
+            num_inference_steps=args.steps,
+            guidance_scale=7.0,
+            generator=gen,
+        ).images[0]
 
-                    with torch.no_grad():
-                        pix = to_tensor(im).unsqueeze(0).to(device, dtype=torch.float16)
-                        if args.encoder == "vae":
-                            lat = encoder_model.encode(pix).latent_dist.sample() * encoder_model.config.scaling_factor
-                            lat = lat.float().cpu()
-                        else:
-                            lat = encoder_model.encode(pix).latents.float().cpu()
+        with torch.no_grad():
+            pix = to_tensor(im).unsqueeze(0).to(device, dtype=torch.float16)
+            if args.encoder == "vae":
+                lat = encoder_model.encode(pix).latent_dist.sample() * encoder_model.config.scaling_factor
+                lat = lat.float().cpu()
+            else:
+                lat = encoder_model.encode(pix).latents.float().cpu()
 
-                    latents_list.append(lat)
-                    char_ids.append(CHAR_TO_ID[ch])
-                    emo_ids.append(EMO_TO_ID[emo])
-                    shot_ids.append(SHOT_TO_ID[shot])
+        latents_list.append(lat)
+        char_ids.append(CHAR_TO_ID[ch])
+        emo_ids.append(EMO_TO_ID[emo])
+        shot_ids.append(SHOT_TO_ID[shot])
 
-                    if len(preview_imgs) < 24 and k == 0 and shot == "closeup":
-                        preview_imgs.append(im)
+        if len(preview_imgs) < 24 and k == 0 and shot == "closeup":
+            preview_imgs.append(im)
 
-                    if count % 12 == 0 or count == total:
-                        print(f"  [{count:03d}/{total}] {ch}/{emo}/{shot} latent={tuple(lat.shape)}")
+        if count % 12 == 0 or count == total:
+            print(f"  [shard {args.shard_id} | {count:03d}/{total}] {ch}/{emo}/{shot} latent={tuple(lat.shape)}")
 
     del pipe, encoder_model
     torch.cuda.empty_cache()
@@ -229,11 +266,15 @@ def main() -> None:
         "emotions": EMOTIONS,
         "shots": SHOTS,
     }
-    out_pt = args.out / "dataset_latents.pt"
+    if args.num_shards > 1:
+        out_pt = args.out / f"dataset_shard_{args.shard_id}.pt"
+    else:
+        out_pt = args.out / "dataset_latents.pt"
     torch.save(payload, out_pt)
     mb = out_pt.stat().st_size / (1024 * 1024)
     print(f"[OK] Saved {tuple(lat_tensor.shape)} -> {out_pt} ({mb:.1f} MB)")
-    _save_grid(preview_imgs, args.out / "_contact_sheet.png", cols=6)
+    sheet_name = f"_contact_sheet_s{args.shard_id}.png" if args.num_shards > 1 else "_contact_sheet.png"
+    _save_grid(preview_imgs, args.out / sheet_name, cols=6)
 
 
 if __name__ == "__main__":
