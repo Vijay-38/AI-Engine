@@ -57,8 +57,8 @@ def main() -> None:
     parser.add_argument("--character", choices=list(CHAR_TO_ID.keys()), default="ranbir")
     parser.add_argument("--emotion", choices=list(EMO_TO_ID.keys()), default="happy")
     parser.add_argument("--shot", choices=list(SHOT_TO_ID.keys()), default="closeup")
-    parser.add_argument("--steps", type=int, default=28)
-    parser.add_argument("--cfg", type=float, default=3.5)
+    parser.add_argument("--steps", type=int, default=48)
+    parser.add_argument("--cfg", type=float, default=2.0)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--upscale", action="store_true", help="2x sharpen/upscale (Real-ESRGAN if installed, else Lanczos+Unsharp)")
     parser.add_argument("--out", type=Path, default=Path("out_tiny.png"))
@@ -151,9 +151,9 @@ def main() -> None:
             img = Image.fromarray(out_bgr[:, :, ::-1])
             print("[UPSCALE] Applied Real-ESRGAN anime 2x")
         except Exception as exc:
-            print(f"[UPSCALE] Fallback Lanczos+Unsharp ({exc})")
+            print(f"[UPSCALE] Fallback Lanczos+gentle unsharp ({exc})")
             img = img.resize((img.width * 2, img.height * 2), Image.Resampling.LANCZOS)
-            img = img.filter(ImageFilter.UnsharpMask(radius=1.4, percent=120, threshold=3))
+            img = img.filter(ImageFilter.UnsharpMask(radius=1.0, percent=45, threshold=4))
 
     img.save(args.out)
     print(f"[OK] Generated {args.character}/{args.emotion}/{args.shot} ({img.width}x{img.height}, {encoder_type}) on {device} -> {args.out}")

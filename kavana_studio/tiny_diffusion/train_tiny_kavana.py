@@ -74,8 +74,9 @@ def main() -> None:
     parser.add_argument("--cfg-drop", type=float, default=0.10, help="Unconditional dropout for CFG")
     parser.add_argument("--ema-decay", type=float, default=0.995)
     parser.add_argument("--flip-aug", action="store_true", help="Random horizontal flip in latent space (2x free data)")
-    parser.add_argument("--save-every", type=int, default=200, help="Save preview grid + checkpoint every N epochs")
-    parser.add_argument("--sample-steps", type=int, default=32)
+    parser.add_argument("--save-every", type=int, default=250, help="Save preview grid + checkpoint every N epochs")
+    parser.add_argument("--sample-steps", type=int, default=48)
+    parser.add_argument("--sample-cfg", type=float, default=2.0, help="CFG scale for previews (2.0 avoids overshoot)")
     parser.add_argument("--resume", type=Path, default=None, help="Optional checkpoint .pt to continue training")
     parser.add_argument("--multi-gpu", action="store_true", help="Use DataParallel across all visible GPUs (2x T4)")
     args = parser.parse_args()
@@ -207,7 +208,7 @@ def main() -> None:
             ema_model.eval()
             samp_norm = schedule.sample_ddim(
                 ema_model, (len(test_pairs), latents.shape[1], lh, lw),
-                c_test, e_test, s_test, steps=args.sample_steps, cfg_scale=3.5, seed=42,
+                c_test, e_test, s_test, steps=args.sample_steps, cfg_scale=args.sample_cfg, seed=42,
             )
             _decode_and_save_grid(
                 samp_norm * lat_std.to(device) + lat_mean.to(device),
@@ -253,7 +254,7 @@ def main() -> None:
         (len(test_pairs), latents.shape[1], lh, lw),
         c_t, e_t, s_t,
         steps=args.sample_steps,
-        cfg_scale=3.5,
+        cfg_scale=args.sample_cfg,
         seed=42,
     )
     samp_lat = samp_norm * lat_std.to(device) + lat_mean.to(device)
