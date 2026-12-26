@@ -559,8 +559,56 @@ function preloadUpcoming() {
   }
 }
 
+let libraryManifest = null;
+
+async function preloadReusableLibrary() {
+  try {
+    const res = await fetch("./library/library_manifest.json");
+    if (!res.ok) return false;
+    libraryManifest = await res.json();
+    // Warm browser cache for instant zero-lag emotion switching
+    for (const chMap of Object.values(libraryManifest.characters || {})) {
+      for (const rel of Object.values(chMap)) {
+        const img = new Image();
+        img.src = `./library/${rel}`;
+      }
+    }
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+function showLibraryStillForBeat(beat) {
+  const imgEl = el("library-frame");
+  if (!imgEl) return false;
+  if (!libraryManifest) {
+    imgEl.classList.add("hidden");
+    return false;
+  }
+  const chMap = libraryManifest.characters?.[beat.speaker];
+  const emo = beat.emotion || "neutral";
+  const rel = chMap?.[emo] || chMap?.neutral || Object.values(chMap || {})[0];
+  if (!rel) {
+    imgEl.classList.add("hidden");
+    return false;
+  }
+  imgEl.src = `./library/${rel}`;
+  imgEl.classList.remove("hidden", "fx-shake", "fx-cry");
+  void imgEl.offsetWidth; // restart CSS animation cleanly
+  if (emo === "angry" || emo === "shocked" || emo === "jealous") {
+    imgEl.classList.add("fx-shake");
+  } else if (emo === "crying" || emo === "sad") {
+    imgEl.classList.add("fx-cry");
+  }
+  return true;
+}
+
 function playBeatVideoOrFallback(beat) {
   const vid = el("clip-video");
+  const imgEl = el("library-frame");
+  // Priority 1: Reusable crisp WebP library (if beat has no MP4 OR MP4 fails)
+  const hasLib = showLibraryStillForBeat(beat);
   if (!vid) return false;
   if (!beat.video_url) {
     vid.pause();
@@ -570,16 +618,16 @@ function playBeatVideoOrFallback(beat) {
   if ("speechSynthesis" in window) window.speechSynthesis.cancel();
   vid.onerror = () => {
     vid.classList.add("hidden");
-    speakLine(beat.line);
+    if (!hasLib) speakLine(beat.line);
   };
   vid.oncanplay = () => {
     vid.classList.remove("hidden");
+    if (imgEl) imgEl.classList.add("hidden");
   };
   vid.muted = !voiceEnabled;
   vid.src = beat.video_url;
   vid.currentTime = 0;
   vid.play().catch(() => {
-    // Autoplay blocked or file missing — stay on 3D fallback cleanly
     vid.classList.add("hidden");
     speakLine(beat.line);
   });
@@ -833,18 +881,37 @@ async function preloadMoMaskLibrary() {
   return loadedCount;
 }
 
-// Boot with sample episode + real MoMask motion library
+function resolveEpisodeMediaUrls(epData, basePrefix) {
+  for (const sc of epData.scenes || []) {
+    for (const b of sc.beats || []) {
+      if (b.video_url && !b.video_url.startsWith("http") && !b.video_url.startsWith("./") && !b.video_url.startsWith("/")) {
+        b.video_url = `${basePrefix}${b.video_url}`;
+      }
+      if (b.audio_url && !b.audio_url.startsWith("http") && !b.audio_url.startsWith("./") && !b.audio_url.startsWith("/")) {
+        b.audio_url = `${basePrefix}${b.audio_url}`;
+      }
+    }
+  }
+  return epData;
+}
+
+// Boot with real 9:16 MP4 episode (falls back to 3D sample episode)
 (async function boot() {
   try {
-    const [epRes, loadedCount] = await Promise.all([
-      fetch("./episode_sample.json"),
+    const [, hasLib, epVideoRes] = await Promise.all([
       preloadMoMaskLibrary(),
+      preloadReusableLibrary(),
+      fetch("./ep01/episode_playable.json").catch(() => null),
     ]);
+    if (epVideoRes && epVideoRes.ok) {
+      episode = resolveEpisodeMediaUrls(await epVideoRes.json(), "./ep01/");
+      restartEpisode();
+      showToast(hasLib ? "Loaded EP01 + Pixar WebP library!" : "Loaded EP01 9:16 MP4 video episode!");
+      return;
+    }
+    const epRes = await fetch("./episode_sample.json");
     episode = await epRes.json();
     restartEpisode();
-    if (loadedCount > 0) {
-      showToast(`Loaded ${loadedCount} real MoMask 3D clips!`);
-    }
   } catch (err) {
     el("dialogue-text").textContent = "Run via a local server (e.g. npx serve) or upload episode_sample.json.";
   }
