@@ -67,6 +67,27 @@ COUPLES: Dict[str, str] = {
     "rohan_aanya_clash": "dramatic confrontation between a jealous young Indian college man in a black shirt and an upset young Indian college woman in a pastel pink top in a sunlit college hallway, emotional tension, movie still",
 }
 
+EXPANSION_POSES: Dict[str, Dict[str, object]] = {
+    "phone_look":       {"desc": "worried expression looking down at a glowing smartphone in hand, soft light", "ip_scale": 0.48, "no_smile": True},
+    "holding_notebook": {"desc": "hugging a college notebook close to chest, gentle hopeful gaze", "ip_scale": 0.56, "no_smile": False},
+    "walking_away":     {"desc": "turning shoulders away and glancing back over shoulder sadly, dramatic hallway", "ip_scale": 0.46, "no_smile": True},
+    "side_profile":     {"desc": "romantic soft side profile close-up, warm golden rim light along hair and cheek", "ip_scale": 0.52, "no_smile": False},
+}
+
+EXPANSION_SCENES: Dict[str, str] = {
+    "college_gate_morning": "bright sunny Indian university entrance gate with trees and warm morning sunlight, movie background, bokeh",
+    "classroom_empty": "warm golden afternoon empty college classroom with wooden desks, sunlight through windows, shallow depth of field",
+    "fest_night_lights": "vibrant college campus festival at night with warm glowing fairy lights and colorful bokeh stage lights, empty set",
+    "rainy_bus_stop": "cozy covered street bus stop during gentle evening rain, warm streetlight reflections on wet road, cinematic bokeh",
+}
+
+EXPANSION_COUPLES: Dict[str, str] = {
+    "ranbir_aanya_handhold": "romantic Pixar 3D medium shot of a handsome young Indian man in a white shirt and a pretty young Indian woman in a pastel pink top holding hands warmly while walking down a sunlit college hallway",
+    "ranbir_aanya_rain": "romantic Pixar 3D close-up of a young Indian man in a white shirt and a young Indian woman in a pink top standing close together under an umbrella during evening rain, glowing streetlights bokeh",
+    "rohan_aanya_arguing": "dramatic Pixar 3D medium shot of an upset young Indian woman in a pink top confronting a defensive young Indian man in a black shirt face to face in a sunlit college hallway, emotional tension",
+    "love_triangle_hallway": "dramatic Pixar 3D movie poster shot of a pretty young Indian woman in a pink top standing between a jealous man in a black shirt on the left and a charming man in a white shirt on the right, college hallway",
+}
+
 STYLE_PREFIX = (
     "feature film Pixar Disney 3D animated movie still, ultra detailed skin texture and hair strands, "
     "volumetric golden hour rim lighting, cinematic shallow depth of field, crisp expressive eyes"
@@ -105,6 +126,7 @@ def main() -> None:
     parser.add_argument("--gpu-id", type=int, default=0)
     parser.add_argument("--chars", type=str, default="aanya,rohan,ranbir")
     parser.add_argument("--include-scenes", action="store_true")
+    parser.add_argument("--pack", choices=["core", "expansion", "all"], default="core", help="core=24 emotions+4 scenes+2 couples, expansion=12 new poses+4 scenes+4 couples")
     parser.add_argument("--webp-quality", type=int, default=88)
     parser.add_argument("--manifest-only", action="store_true")
     args = parser.parse_args()
@@ -113,21 +135,25 @@ def main() -> None:
     png_root = args.out / "png"
     sheet_root = args.out / "sheets"
 
+    all_emos = EMOTIONS + list(EXPANSION_POSES.keys())
+    all_scenes = {**SCENES, **EXPANSION_SCENES}
+    all_couples = {**COUPLES, **EXPANSION_COUPLES}
+
     if args.manifest_only:
         manifest: Dict[str, object] = {"characters": {}, "scenes": {}, "couples": {}}
         for ch in CHARACTERS:
             ch_map: Dict[str, str] = {}
-            for emo in EMOTIONS:
+            for emo in all_emos:
                 rel = f"{ch}/{emo}.webp"
                 if (webp_root / rel).exists():
                     ch_map[emo] = rel
             if ch_map:
                 manifest["characters"][ch] = ch_map
-        for sc in SCENES:
+        for sc in all_scenes:
             rel = f"scenes/{sc}.webp"
             if (webp_root / rel).exists():
                 manifest["scenes"][sc] = rel
-        for cp in COUPLES:
+        for cp in all_couples:
             rel = f"couples/{cp}.webp"
             if (webp_root / rel).exists():
                 manifest["couples"][cp] = rel
@@ -163,8 +189,17 @@ def main() -> None:
         return final_im
 
     # Optional: scenes & couples (pure SDXL, no IP-Adapter needed)
+    active_scenes: Dict[str, str] = {}
+    active_couples: Dict[str, str] = {}
+    if args.pack in ("core", "all"):
+        active_scenes.update(SCENES)
+        active_couples.update(COUPLES)
+    if args.pack in ("expansion", "all"):
+        active_scenes.update(EXPANSION_SCENES)
+        active_couples.update(EXPANSION_COUPLES)
+
     if args.include_scenes:
-        for i, (name, desc) in enumerate(SCENES.items()):
+        for i, (name, desc) in enumerate(active_scenes.items()):
             prompt = f"{STYLE_PREFIX}, {desc}"
             gen = torch.Generator(device=device).manual_seed(args.seed + 500 + i * 11)
             im = pipe(
@@ -175,7 +210,7 @@ def main() -> None:
             save_pair(im, f"scenes/{name}")
             print(f"[SCENE] Saved scenes/{name}.webp")
 
-        for i, (name, desc) in enumerate(COUPLES.items()):
+        for i, (name, desc) in enumerate(active_couples.items()):
             prompt = f"{STYLE_PREFIX}, {desc}"
             gen = torch.Generator(device=device).manual_seed(args.seed + 900 + i * 13)
             im = pipe(
@@ -186,7 +221,14 @@ def main() -> None:
             save_pair(im, f"couples/{name}")
             print(f"[COUPLE] Saved couples/{name}.webp")
 
-    # Load IP-Adapter for face-locked character emotions
+    # Select emotion/pose specs for requested pack
+    active_specs: Dict[str, Dict[str, object]] = {}
+    if args.pack in ("core", "all"):
+        active_specs.update(EMOTION_SPECS)
+    if args.pack in ("expansion", "all"):
+        active_specs.update(EXPANSION_POSES)
+
+    # Load IP-Adapter for face-locked character emotions/poses
     target_chars = [c.strip() for c in args.chars.split(",") if c.strip() in CHARACTERS]
     if target_chars:
         pipe.load_ip_adapter(
@@ -201,8 +243,7 @@ def main() -> None:
             hero_im = Image.open(hero_path).convert("RGB")
             sheet_items: List[tuple] = []
 
-            for e_idx, emo in enumerate(EMOTIONS):
-                spec = EMOTION_SPECS[emo]
+            for e_idx, (emo, spec) in enumerate(active_specs.items()):
                 ip_scale = float(spec["ip_scale"])
                 neg = (NO_SMILE_PREFIX + BASE_NEGATIVE) if spec["no_smile"] else BASE_NEGATIVE
                 prompt = (
@@ -221,7 +262,8 @@ def main() -> None:
                 sheet_items.append((f"{ch} / {emo}", final_im))
                 print(f"[LIB] Saved {ch}/{emo}.webp (ip_scale={ip_scale})")
 
-            save_sheet(sheet_items, sheet_root / f"sheet_{ch}.png", cols=4)
+            sheet_suffix = "" if args.pack == "core" else f"_{args.pack}"
+            save_sheet(sheet_items, sheet_root / f"sheet_{ch}{sheet_suffix}.png", cols=4)
 
     del pipe
     torch.cuda.empty_cache()
