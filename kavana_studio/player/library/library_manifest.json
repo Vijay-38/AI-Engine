@@ -1,0 +1,64 @@
+{
+  "characters": {
+    "aanya": {
+      "angry": "aanya/angry.webp",
+      "crying": "aanya/crying.webp",
+      "defensive": "aanya/defensive.webp",
+      "happy": "aanya/happy.webp",
+      "holding_notebook": "aanya/holding_notebook.webp",
+      "jealous": "aanya/jealous.webp",
+      "neutral": "aanya/neutral.webp",
+      "phone_look": "aanya/phone_look.webp",
+      "shocked": "aanya/shocked.webp",
+      "shy": "aanya/shy.webp",
+      "side_profile": "aanya/side_profile.webp",
+      "walking_away": "aanya/walking_away.webp"
+    },
+    "rohan": {
+      "angry": "rohan/angry.webp",
+      "crying": "rohan/crying.webp",
+      "defensive": "rohan/defensive.webp",
+      "happy": "rohan/happy.webp",
+      "holding_notebook": "rohan/holding_notebook.webp",
+      "jealous": "rohan/jealous.webp",
+      "neutral": "rohan/neutral.webp",
+      "phone_look": "rohan/phone_look.webp",
+      "shocked": "rohan/shocked.webp",
+      "shy": "rohan/shy.webp",
+      "side_profile": "rohan/side_profile.webp",
+      "walking_away": "rohan/walking_away.webp"
+    },
+    "ranbir": {
+      "angry": "ranbir/angry.webp",
+      "crying": "ranbir/crying.webp",
+      "defensive": "ranbir/defensive.webp",
+      "happy": "ranbir/happy.webp",
+      "holding_notebook": "ranbir/holding_notebook.webp",
+      "jealous": "ranbir/jealous.webp",
+      "neutral": "ranbir/neutral.webp",
+      "phone_look": "ranbir/phone_look.webp",
+      "shocked": "ranbir/shocked.webp",
+      "shy": "ranbir/shy.webp",
+      "side_profile": "ranbir/side_profile.webp",
+      "walking_away": "ranbir/walking_away.webp"
+    }
+  },
+  "scenes": {
+    "canteen": "scenes/canteen.webp",
+    "classroom_empty": "scenes/classroom_empty.webp",
+    "college_gate_morning": "scenes/college_gate_morning.webp",
+    "fest_night_lights": "scenes/fest_night_lights.webp",
+    "hallway_golden": "scenes/hallway_golden.webp",
+    "library_rain": "scenes/library_rain.webp",
+    "rainy_bus_stop": "scenes/rainy_bus_stop.webp",
+    "rooftop_sunset": "scenes/rooftop_sunset.webp"
+  },
+  "couples": {
+    "love_triangle_hallway": "couples/love_triangle_hallway.webp",
+    "ranbir_aanya_close": "couples/ranbir_aanya_close.webp",
+    "ranbir_aanya_handhold": "couples/ranbir_aanya_handhold.webp",
+    "ranbir_aanya_rain": "couples/ranbir_aanya_rain.webp",
+    "rohan_aanya_arguing": "couples/rohan_aanya_arguing.webp",
+    "rohan_aanya_clash": "couples/rohan_aanya_clash.webp"
+  }
+}
