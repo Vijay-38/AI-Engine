@@ -1,0 +1,147 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Kavana — Kaggle Remote Generator</title>
+  <style>
+    * { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
+    body { margin: 0; background: #0d0e14; color: #f2f3f8; padding: 24px; }
+    .wrap { max-width: 960px; margin: 0 auto; }
+    h1 { margin: 0 0 6px; font-size: 24px; }
+    .sub { color: #9aa0b4; margin-bottom: 18px; font-size: 14px; }
+    .card { background: #161822; border: 1px solid #262a3b; border-radius: 14px; padding: 18px; margin-bottom: 18px; }
+    label { display: block; font-size: 13px; color: #b7bdd0; margin-bottom: 6px; }
+    textarea, select, button { width: 100%; border-radius: 10px; border: 1px solid #2f3449; background: #0f1119; color: #fff; padding: 10px 12px; font-size: 14px; }
+    textarea { min-height: 82px; resize: vertical; }
+    .row { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 12px; margin-top: 12px; }
+    button { background: linear-gradient(135deg, #ff4d8d, #7b61ff); border: none; font-weight: 600; cursor: pointer; margin-top: 14px; padding: 12px; }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    .pill { display: inline-block; padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; background: #262a3b; color: #cfd5e8; }
+    .pill.ok { background: #133b2c; color: #5ef0a8; }
+    .pill.err { background: #441822; color: #ff7a92; }
+    .pill.run { background: #282452; color: #b6a8ff; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 12px; }
+    .item { background: #0f1119; border: 1px solid #262a3b; border-radius: 12px; overflow: hidden; }
+    .item img, .item video { width: 100%; display: block; aspect-ratio: 9 / 16; object-fit: cover; }
+    .meta { padding: 8px; font-size: 11px; color: #9aa0b4; display: flex; justify-content: space-between; align-items: center; }
+    .meta a { color: #ff78aa; text-decoration: none; }
+    #errBox { color: #ff8aa0; font-size: 13px; margin-top: 8px; white-space: pre-wrap; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>Kavana — Kaggle Remote Generator</h1>
+    <div class="sub">Send a prompt → Kaggle runs GPU T4 in the background → auto-downloads straight into your gallery.</div>
+
+    <div class="card">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+        <span id="kaggleBadge" class="pill">Checking Kaggle CLI...</span>
+        <span id="statusBadge" class="pill">idle</span>
+      </div>
+
+      <label for="prompt">Prompt</label>
+      <textarea id="prompt" placeholder="Aanya smiling shyly under golden college hallway lights..."></textarea>
+
+      <div class="row">
+        <div>
+          <label for="character">Character</label>
+          <select id="character">
+            <option value="aanya">Aanya (face-locked)</option>
+            <option value="rohan">Rohan (face-locked)</option>
+            <option value="ranbir">Ranbir (face-locked)</option>
+            <option value="scene">Scene / Background</option>
+          </select>
+        </div>
+        <div>
+          <label for="mode">Output Mode</label>
+          <select id="mode">
+            <option value="image">Image (SDXL-Base + IP-Adapter, 720×1280)</option>
+            <option value="video">Video (LTX-Video 2B, 4.0s)</option>
+          </select>
+        </div>
+        <div style="display:flex;align-items:end;">
+          <button id="genBtn" onclick="startGen()">Generate on Kaggle</button>
+        </div>
+      </div>
+
+      <div id="statusMsg" style="margin-top:12px;font-size:13px;color:#c9d0e5;"></div>
+      <div id="errBox"></div>
+    </div>
+
+    <div class="card">
+      <h3 style="margin:0 0 12px;font-size:16px;">Downloaded Outputs</h3>
+      <div id="gallery" class="grid"></div>
+    </div>
+  </div>
+
+  <script>
+    async function checkKaggle() {
+      const r = await fetch('/api/check_kaggle').then(x => x.json());
+      const b = document.getElementById('kaggleBadge');
+      if (r.ready) {
+        b.textContent = 'Kaggle ready: ' + r.username;
+        b.className = 'pill ok';
+      } else {
+        b.textContent = 'Kaggle not configured (see README.md)';
+        b.className = 'pill err';
+      }
+    }
+
+    async function loadGallery() {
+      const items = await fetch('/api/gallery').then(x => x.json());
+      const g = document.getElementById('gallery');
+      if (!items.length) {
+        g.innerHTML = '<div style="color:#7d849b;font-size:13px;">No downloads yet.</div>';
+        return;
+      }
+      g.innerHTML = items.map(it => `
+        <div class="item">
+          ${it.type === 'video'
+            ? `<video src="${it.url}" controls loop muted playsinline></video>`
+            : `<img src="${it.url}" alt="${it.name}" />`}
+          <div class="meta">
+            <span>${it.kb} KB</span>
+            <a href="${it.url}" download="${it.name}">Download</a>
+          </div>
+        </div>
+      `).join('');
+    }
+
+    let lastStatus = 'idle';
+    async function pollStatus() {
+      const s = await fetch('/api/status').then(x => x.json());
+      const sb = document.getElementById('statusBadge');
+      sb.textContent = s.status;
+      sb.className = 'pill ' + (s.status === 'complete' ? 'ok' : s.status === 'error' ? 'err' : ['pushing','running','downloading'].includes(s.status) ? 'run' : '');
+      document.getElementById('statusMsg').textContent = s.message || '';
+      document.getElementById('errBox').textContent = s.error || '';
+      document.getElementById('genBtn').disabled = ['pushing','running','downloading'].includes(s.status);
+      if (s.status === 'complete' && lastStatus !== 'complete') loadGallery();
+      lastStatus = s.status;
+    }
+
+    async function startGen() {
+      const prompt = document.getElementById('prompt').value.trim();
+      const character = document.getElementById('character').value;
+      const mode = document.getElementById('mode').value;
+      document.getElementById('errBox').textContent = '';
+      const r = await fetch('/api/generate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ prompt, character, mode }),
+      });
+      const d = await r.json();
+      if (!r.ok) {
+        document.getElementById('errBox').textContent = d.error || 'Failed to start job';
+      }
+      pollStatus();
+    }
+
+    checkKaggle();
+    loadGallery();
+    pollStatus();
+    setInterval(pollStatus, 5000);
+  </script>
+</body>
+</html>
